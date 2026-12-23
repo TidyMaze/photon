@@ -1,0 +1,10 @@
+{
+  "name": "photon-bench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "three": "0.188.0",
+    "three-gpu-pathtracer": "0.0.31",
+    "three-mesh-bvh": "0.10.1"
+  }
+}

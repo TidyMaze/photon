@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+pkg/
+test-results/
+playwright-report/
+.DS_Store
+bench/out/
+/report/

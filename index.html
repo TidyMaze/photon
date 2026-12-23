@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Photon</title>
+    <link rel="icon" href="data:," />
+    <style>
+      :root { color-scheme: dark; font: 16px/1.4 system-ui, sans-serif; color: #f4f4f4; }
+      body { margin: 0; overflow: hidden; background: #000; }
+      [hidden] { display: none !important; }
+      canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+      .card { position: fixed; background: rgb(14 16 20 / 88%); border: 1px solid #5b606b; border-radius: 8px; }
+      button, select { font: inherit; color: inherit; background: #262a33; border: 1px solid #8a909c; border-radius: 6px; padding: 0.35rem 0.6rem; }
+      :focus-visible { outline: 3px solid #ffd54a; outline-offset: 2px; }
+      /* A dark edge around the yellow ring: it has to show over a bright sky too. */
+      #toggle:focus-visible, #message button:focus-visible { box-shadow: 0 0 0 7px #000; }
+      canvas:focus-visible { outline: none; }
+      body:has(canvas:focus-visible)::after { content: ''; position: fixed; inset: 0; border: 3px solid #ffd54a; box-shadow: inset 0 0 0 2px #000; pointer-events: none; }
+      input { accent-color: #ffd54a; }
+      input[type='range'] { height: 1.5rem; margin: 0; }
+      input[type='checkbox'] { width: 1.5rem; height: 1.5rem; margin: 0; }
+      #toggle { position: fixed; top: 0.75rem; right: 0.75rem; background: rgb(14 16 20 / 88%); }
+      #panel { top: 3.5rem; right: 0.75rem; width: 17rem; max-height: calc(100% - 4.5rem); overflow: auto; padding: 0.75rem; box-sizing: border-box; }
+      #panel label, #panel .row { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-top: 0.5rem; }
+      #panel > label:first-child { margin-top: 0; }
+      #panel input[type='range'], #panel select, #save { width: 100%; }
+      fieldset { border: 0; margin: 0; padding: 0; }
+      legend { padding: 0; margin-top: 0.6rem; font-weight: 600; }
+      dl { display: grid; grid-template-columns: auto 1fr; gap: 0.15rem 0.75rem; margin: 0.8rem 0 0; }
+      dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+      #panel p { margin: 0.8rem 0 0; color: #d3d6dc; }
+      #message { left: 50%; bottom: 1.5rem; translate: -50% 0; width: max-content; max-width: min(34rem, calc(100% - 3rem)); padding: 0.75rem 1rem; display: flex; align-items: center; gap: 1rem; }
+      .touch { display: none; }
+      @media (pointer: coarse) {
+        .mouse { display: none; }
+        .touch { display: inline; }
+        button, select { min-height: 2.75rem; }
+      }
+      /* On a narrow screen the panel is a sheet at the bottom, and the message moves to the top. */
+      @media (max-width: 600px) {
+        #panel { top: auto; bottom: 0.5rem; left: 0.5rem; right: 0.5rem; width: auto; max-height: 44%; }
+        #message { top: 4rem; bottom: auto; }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="view" tabindex="0" aria-label="Image de la scène. Flèches pour tourner, plus et moins pour s’approcher."></canvas>
+    <button id="toggle" type="button" aria-controls="panel" aria-expanded="true">Réglages (H)</button>
+    <aside id="panel" class="card" aria-label="Réglages">
+      <label for="scene">Scène</label>
+      <select id="scene"></select>
+
+      <label for="exposure"><span>Exposition (IL)</span><output id="exposure-value" for="exposure"></output></label>
+      <input id="exposure" type="range" min="-6" max="6" step="0.1" />
+
+      <label for="aperture"><span>Ouverture</span><output id="aperture-value" for="aperture"></output></label>
+      <input id="aperture" type="range" min="0" max="8" step="1" />
+
+      <label for="focus"><span>Mise au point</span><output id="focus-value" for="focus"></output></label>
+      <input id="focus" type="range" min="-1.3" max="2" step="0.01" />
+
+      <fieldset id="sun">
+        <legend>Soleil</legend>
+        <label for="sun-height"><span>Hauteur</span><output id="sun-height-value" for="sun-height"></output></label>
+        <input id="sun-height" type="range" min="0" max="90" step="1" />
+        <label for="sun-direction"><span>Direction</span><output id="sun-direction-value" for="sun-direction"></output></label>
+        <input id="sun-direction" type="range" min="-180" max="180" step="1" />
+      </fieldset>
+
+      <div class="row"><label for="denoise">Débruitage</label><input id="denoise" type="checkbox" checked /></div>
+      <div class="row"><button id="save" type="button">Enregistrer en PNG</button></div>
+
+      <dl>
+        <dt>Image</dt><dd id="picture"></dd>
+        <dt>Échantillons</dt><dd id="samples">0</dd>
+        <dt>Temps par image</dt><dd id="time"></dd>
+        <dt>Triangles</dt><dd id="triangles"></dd>
+        <dt>Résolution</dt><dd id="resolution"></dd>
+      </dl>
+      <p>
+        <span class="mouse">Glisser pour tourner, clic droit ou Maj pour déplacer, molette pour s’approcher, double-clic pour la mise au
+        point. Au clavier : flèches, + et −. Déposez un fichier .glb, .gltf ou .hdr sur la page pour l’ouvrir.</span>
+        <span class="touch">Glisser avec un doigt pour tourner, avec deux pour déplacer ou s’approcher.</span>
+      </p>
+    </aside>
+    <div id="message" class="card" role="status">
+      <span id="message-text">Préparation du rendu…</span>
+      <button id="message-action" type="button" hidden></button>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

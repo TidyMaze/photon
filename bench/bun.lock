@@ -1,0 +1,21 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "photon-bench",
+      "dependencies": {
+        "three": "0.188.0",
+        "three-gpu-pathtracer": "0.0.31",
+        "three-mesh-bvh": "0.10.1",
+      },
+    },
+  },
+  "packages": {
+    "three": ["three@0.188.0", "", {}, "sha512-GaivmqgAanchd5Jcw3qV2BY6HwWjkJsYDIuG7MHFNAiVFqrJJjgUtZR+wfCNNIfoWb7pFGcI5nywzfeyvCamYg=="],
+
+    "three-gpu-pathtracer": ["three-gpu-pathtracer@0.0.31", "", { "peerDependencies": { "@react-three/fiber": "^9.0.0", "react": "^19.0.0", "three": ">=0.187.0", "three-mesh-bvh": ">=0.10.1" }, "optionalPeers": ["@react-three/fiber", "react"] }, "sha512-zYc6oaTd967fNE0zIW8F4+nFcsuW5yLaFivYsohU/hvDehMgXSdAnZJ44kQ5nvWJ1ZwcL05ooHsi/xJq/CV0NQ=="],
+
+    "three-mesh-bvh": ["three-mesh-bvh@0.10.1", "", { "peerDependencies": { "three": ">= 0.159.0" } }, "sha512-iFaMOwSfUV34x6t5b5rxjfQ/uiobViRUh2xEZhFsNjsFB20mYeNfSSkLgSibysLuxMA0yPXhSrXiTvZNBjKRIw=="],
+  }
+}
