@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import type { Vec3 } from '../src/types';
 import { cornell } from '../src/scene/demos/cornell';
 import { cameraUniform } from '../src/render/camera';
-import { createPathQueues, PathTracer } from '../src/render/path-tracer';
+import { createPathQueues, maxQueuePixels, PathTracer } from '../src/render/path-tracer';
 import { gpuDevice } from './gpu';
 import { readTexture, render, sceneGpu } from './render-harness';
 import { build, camera, NO_SKY, room } from './render-scenes';
@@ -68,4 +68,9 @@ describe('queues shared between tracers', () => {
     const gpu = await sceneGpu(cornell());
     await expect(PathTracer.create(device, gpu, 48, 48, { queues: createPathQueues(device, 100) })).rejects.toThrow('too small');
   });
+});
+
+// A queue holds a 16 byte header and 128 bytes per pixel.
+test('the largest queue that fits a binding', () => {
+  expect(maxQueuePixels(128 * 1024 * 1024)).toBe(1024 * 1024 - 1);
 });

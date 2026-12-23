@@ -27,22 +27,38 @@ export interface Environment {
 
 const NO_SUN: Sun = { direction: [0, 1, 0], radiance: [0, 0, 0] };
 
+/** What a renderer uploads: the CPU half of an environment, the same for every graphics API. */
+export interface PreparedEnvironment {
+  width: number;
+  height: number;
+  /** RGBA half floats. */
+  texels: Uint16Array<ArrayBuffer>;
+  /** Alias table, two words per texel. */
+  table: Uint32Array<ArrayBuffer>;
+  /** `EnvParams` in env.wgsl. */
+  params: Float32Array<ArrayBuffer>;
+}
+
 export async function createEnvironment(device: GPUDevice, desc: EnvironmentDesc): Promise<Environment> {
+  return upload(device, await prepareEnvironment(desc));
+}
+
+export async function prepareEnvironment(desc: EnvironmentDesc): Promise<PreparedEnvironment> {
   switch (desc.kind) {
     case 'constant':
-      return uploadEnvironment(device, { width: 1, height: 1, data: new Float32Array(desc.radiance) }, NO_SUN, 0, 1);
+      return encodeEnvironment({ width: 1, height: 1, data: new Float32Array(desc.radiance) }, NO_SUN, 0, 1);
     case 'sky': {
       const { sunElevation, sunAzimuth, turbidity, intensity } = desc;
       const sky = generateSky(sunElevation, turbidity);
       const level = Math.cos(sunElevation);
       const direction: Vec3 = [level * Math.sin(sunAzimuth), Math.sin(sunElevation), -level * Math.cos(sunAzimuth)];
-      return uploadEnvironment(device, sky, { direction, radiance: sky.sunRadiance }, sunAzimuth / (2 * Math.PI), intensity);
+      return encodeEnvironment(sky, { direction, radiance: sky.sunRadiance }, sunAzimuth / (2 * Math.PI), intensity);
     }
     case 'hdr': {
       const response = await fetch(desc.url);
       if (!response.ok) throw new Error(`Environment ${desc.url}: HTTP ${response.status}`);
       const map = parseHdr(new Uint8Array(await response.arrayBuffer()));
-      return uploadEnvironment(device, map, NO_SUN, desc.rotation / (2 * Math.PI), desc.intensity);
+      return encodeEnvironment(map, NO_SUN, desc.rotation / (2 * Math.PI), desc.intensity);
     }
   }
 }
@@ -55,6 +71,10 @@ export function uploadEnvironment(
   turns: number,
   intensity: number,
 ): Environment {
+  return upload(device, encodeEnvironment(map, sun, turns, intensity));
+}
+
+function encodeEnvironment(map: EnvironmentMap, sun: Sun, turns: number, intensity: number): PreparedEnvironment {
   const { width, height } = map;
   const { texels, weights, scale } = encodeMap(map);
   const { table, total } = buildAliasTable(weights);
@@ -70,7 +90,10 @@ export function uploadEnvironment(
     ...sunRadiance, sunProbability,
     turns, mapIntensity, total > 0 ? 1 / total : 0, 0,
   ]);
+  return { width, height, texels, table, params };
+}
 
+function upload(device: GPUDevice, { width, height, texels, table, params }: PreparedEnvironment): Environment {
   const paramsBuffer = device.createBuffer({ size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(paramsBuffer, 0, params);
   const aliasBuffer = device.createBuffer({ size: table.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });

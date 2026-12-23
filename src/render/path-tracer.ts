@@ -34,6 +34,11 @@ export function createPathQueues(device: GPUDevice, pixels: number): PathQueues 
   return [queue(), queue()];
 }
 
+/** Pixels of the largest queue that fits in `bytes`. */
+export function maxQueuePixels(bytes: number): number {
+  return Math.floor((bytes - QUEUE_HEADER) / STATE_BYTES);
+}
+
 export interface Shared {
   /** `PathTracer.compile` of the same device. */
   kernels?: Promise<GPUComputePipeline[]>;

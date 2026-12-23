@@ -85,3 +85,24 @@ The three guides describe the same first hit, whatever happens to the path after
 - Expected values come from closed forms or brute force, never from the code under test.
 - Chrome is checked at every milestone, not only at the end: `bunx playwright test e2e/<your>.spec.ts` (headless, installed Chrome).
   `e2e/shaders.spec.ts` already compiles every module of `src/shaders` in Chrome.
+
+## WebGL2 renderer (`src/gl/`)
+
+Runs where WebGPU is missing or refuses its limits: phones above all. No new library. Same scene data, same random numbers and
+same estimator as the WGSL, so both give nearly the same image sample for sample: the tests compare them.
+
+- `context.ts`: `createGl`, `createProgram`, `createTexture`, `createTarget`, `draw`. Every pass goes through `draw`.
+- `shaders/*.glsl`, composed by `glsl('name', ...)`. Each is the twin of the WGSL module of the same name, with the same function names
+  and comments only where it differs. A change to one is made to the other.
+- Off screen, row 0 is the top of the image, pixel = `ivec2(gl_FragCoord.xy)`. Only the display turns it over.
+- Storage buffers become `RGBA32UI` textures (never float ones: a small integer seen as a float is a denormal and may be flushed).
+- GLSL ES 3.00 has no `bitCount`, `findMSB`, `findLSB`, `bitfieldReverse`, `unpackUnorm4x8`: written by hand.
+
+| Unit | Interface |
+|---|---|
+| `scene.ts` | `createGlScene(context, scene: SceneData): Promise<GlScene>`; `GlScene { inputs: Record<string, Texture>; values: Record<string, number \| ArrayLike<number>>; setEnvironment(desc): Promise<void>; destroy() }`, passed as they are to `draw` |
+| `tracer.ts` | `compileTracer(context): Promise<Program>`; `new GlTracer(context, program, width, height)`; `output: Target` with textures radiance, albedo, normal + roughness (`RGBA16F`), distance + material (`distanceFormat`), as the WebGPU tracer writes them; `render(scene, { camera, sample, clamp?, maxBounces? }, rows?)` one sample per pixel; `destroy()` |
+| `accumulator.ts` | `GlAccumulator.create(context, width, height)`; `add(tracer.output)`; `samples`; `radiance`, `albedo`, `normal`, `distance: Texture`; `reset()`; `destroy()` |
+| `denoiser.ts` | `GlDenoiser.create(context)`; `moving(inputs, camera, previousCamera, reset): Texture` (reprojection + a-trous on one sample); `still(accumulator): Texture` (a-trous on the mean, fading as the mean converges, in place of OIDN); `destroy()` |
+| `display.ts` | `GlDisplay.create(context)`; `draw(source: Texture, { exposure, bloom })` to the canvas; `destroy()` |
+| `viewer.ts` | `GlViewer.create(canvas, callbacks)`, with every public member of `Viewer` |

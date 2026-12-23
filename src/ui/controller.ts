@@ -1,5 +1,7 @@
 /** Traced pixels never exceed this: the target machine is fanless. */
 export const MAX_TRACED_PIXELS = 2_100_000;
+/** A phone has less memory, and WebGL2 runs where it is scarce. */
+export const PHONE_TRACED_PIXELS = 700_000;
 /** Render scales while the camera moves. */
 export const SCALES = [0.25, 0.35, 0.5, 0.7, 1];
 // Low on purpose: a wrong GPU time must not grow one submit past the watchdog of the GPU.
@@ -44,11 +46,47 @@ export function blendWeight(samples: number): number {
   return t * t * (3 - 2 * t);
 }
 
-export function traceSize(cssWidth: number, cssHeight: number, pixelRatio: number): { canvas: [number, number]; trace: [number, number] } {
+export function traceSize(cssWidth: number, cssHeight: number, pixelRatio: number, maxPixels = MAX_TRACED_PIXELS): { canvas: [number, number]; trace: [number, number] } {
   const canvas: [number, number] = [
     Math.max(1, Math.round(cssWidth * pixelRatio)),
     Math.max(1, Math.round(cssHeight * pixelRatio)),
   ];
-  const shrink = Math.min(1, Math.sqrt(MAX_TRACED_PIXELS / (canvas[0] * canvas[1])));
+  const shrink = Math.min(1, Math.sqrt(maxPixels / (canvas[0] * canvas[1])));
   return { canvas, trace: [Math.max(1, Math.floor(canvas[0] * shrink)), Math.max(1, Math.floor(canvas[1] * shrink))] };
+}
+
+/** Milliseconds of a preview frame. Safari's GPU timer reads next to nothing: the clock is right then, if coarser. */
+export function frameTime(gpu: number, clock: number): number {
+  return gpu < 0.5 ? clock : gpu;
+}
+
+/**
+ * Where WebGL has no GPU timer: 1 to do more, -1 to do less, from the time a submit took and the refresh period of
+ * the display, both in milliseconds. The time is only known to a refresh.
+ */
+export function pace(ms: number, period: number): -1 | 0 | 1 {
+  if (ms > Math.max(25, 1.6 * period)) return -1;
+  return ms < Math.max(20, 1.2 * period) ? 1 : 0;
+}
+
+/** Rows of pixels for the next submit, from the time of one of `rows`. */
+export function nextRows(rows: number, ms: number, period: number, most: number): number {
+  const step = pace(ms, period);
+  if (step < 0) return Math.max(1, Math.floor(rows / 2));
+  return step > 0 ? Math.min(most, Math.ceil(rows * 1.5)) : rows;
+}
+
+const NARROW = 4 / 3;
+const WIDEST = (75 * Math.PI) / 180;
+
+/**
+ * A picture narrower than 4:3 keeps the width it shows at 4:3: a wider vertical angle, up to a ceiling, and the eye
+ * `back` times farther for the rest.
+ */
+export function fitView(fovY: number, aspect: number): { fovY: number; back: number } {
+  if (aspect >= NARROW) return { fovY, back: 1 };
+  const half = (Math.tan(fovY / 2) * NARROW) / aspect;
+  const wanted = 2 * Math.atan(half);
+  const widest = Math.max(fovY, WIDEST);
+  return wanted <= widest ? { fovY: wanted, back: 1 } : { fovY: widest, back: half / Math.tan(widest / 2) };
 }

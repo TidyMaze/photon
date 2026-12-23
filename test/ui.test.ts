@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { blendWeight, MAX_SAMPLES_PER_FRAME, MAX_TRACED_PIXELS, nextSamples, nextScale, previewLevel, SCALES, traceSize } from '../src/ui/controller';
+import {
+  blendWeight,
+  fitView,
+  frameTime,
+  MAX_SAMPLES_PER_FRAME,
+  MAX_TRACED_PIXELS,
+  nextRows,
+  nextSamples,
+  nextScale,
+  pace,
+  PHONE_TRACED_PIXELS,
+  previewLevel,
+  SCALES,
+  traceSize,
+} from '../src/ui/controller';
 import { dolly, ease, frameBounds, lensRadiusFor, orbit, pan, planarDepth, poseFrom, positionOf, type Pose } from '../src/ui/orbit';
 
 const distanceBetween = (a: number[], b: number[]) => Math.hypot(...a.map((x, k) => x - b[k]!));
@@ -163,5 +177,72 @@ describe('traced size', () => {
     expect(trace[0] * trace[1]).toBeLessThanOrEqual(MAX_TRACED_PIXELS);
     expect(trace[0] * trace[1]).toBeGreaterThan(0.98 * MAX_TRACED_PIXELS);
     expect(trace[0] / trace[1]).toBeCloseTo(3456 / 2234, 2);
+  });
+});
+
+describe('traced size on a phone', () => {
+  it('takes a lower cap, keeping the shape and the canvas', () => {
+    const { canvas, trace } = traceSize(390, 844, 3, PHONE_TRACED_PIXELS);
+    expect(PHONE_TRACED_PIXELS).toBe(700_000);
+    expect(canvas).toEqual([1170, 2532]);
+    expect(trace[0] * trace[1]).toBeLessThanOrEqual(PHONE_TRACED_PIXELS);
+    expect(trace[0] * trace[1]).toBeGreaterThan(0.98 * PHONE_TRACED_PIXELS);
+    expect(trace[0] / trace[1]).toBeCloseTo(1170 / 2532, 2);
+  });
+});
+
+describe('pacing of WebGL draws, timed to the refresh of the display', () => {
+  it('grows work done within a refresh, shrinks work that takes several', () => {
+    expect(pace(16.7, 16.7)).toBe(1);
+    expect(pace(33.3, 16.7)).toBe(-1);
+    expect(pace(23, 16.7)).toBe(0);
+  });
+  it('still grows on a display held at 30 Hz, and shrinks above 30 ms on one at 120 Hz', () => {
+    expect(pace(33.3, 33.3)).toBe(1);
+    expect(pace(66.7, 33.3)).toBe(-1);
+    expect(pace(33.3, 8.3)).toBe(-1);
+  });
+  it('adapts the rows of a submit between one row and the most allowed', () => {
+    expect(nextRows(100, 16.7, 16.7, 1000)).toBe(150);
+    expect(nextRows(900, 16.7, 16.7, 1000)).toBe(1000);
+    expect(nextRows(100, 50, 16.7, 1000)).toBe(50);
+    expect(nextRows(1, 500, 16.7, 1000)).toBe(1);
+    expect(nextRows(1, 16.7, 16.7, 1000)).toBe(2);
+    expect(nextRows(100, 23, 16.7, 1000)).toBe(100);
+  });
+});
+
+describe('field of view of a narrow picture', () => {
+  const degrees = (angle: number) => (angle * Math.PI) / 180;
+  const halfWidth = ({ fovY, back }: { fovY: number; back: number }, aspect: number) => back * Math.tan(fovY / 2) * aspect;
+  const at43 = (fovY: number) => Math.tan(fovY / 2) * (4 / 3);
+  it('leaves a picture of 4:3 or wider alone', () => {
+    for (const aspect of [4 / 3, 16 / 9]) expect(fitView(degrees(40), aspect)).toEqual({ fovY: degrees(40), back: 1 });
+  });
+  it('widens a slightly narrower one, keeping the width seen at 4:3', () => {
+    const fit = fitView(degrees(40), 1);
+    expect(fit.back).toBe(1);
+    expect(fit.fovY).toBeGreaterThan(degrees(40));
+    expect(halfWidth(fit, 1)).toBeCloseTo(at43(degrees(40)), 9);
+  });
+  it('stops widening at 75 degrees and steps back for the rest', () => {
+    const fit = fitView(degrees(40), 390 / 844);
+    expect(fit.fovY).toBeCloseTo(degrees(75), 9);
+    expect(fit.back).toBeGreaterThan(1);
+    expect(halfWidth(fit, 390 / 844)).toBeCloseTo(at43(degrees(40)), 9);
+  });
+  it('never narrows a scene that is already wider than the ceiling', () => {
+    const fit = fitView(degrees(90), 0.5);
+    expect(fit.fovY).toBeCloseTo(degrees(90), 9);
+    expect(halfWidth(fit, 0.5)).toBeCloseTo(at43(degrees(90)), 9);
+  });
+});
+
+describe('the time of a preview frame', () => {
+  it('is the one of the GPU, unless too short to be true', () => {
+    expect(frameTime(6, 21)).toBe(6);
+    // Safari: 0 to 0.2 ms for a whole frame.
+    expect(frameTime(0, 21)).toBe(21);
+    expect(frameTime(0.2, 21)).toBe(21);
   });
 });

@@ -1,24 +1,29 @@
 import { dolly, orbit, pan } from './orbit';
 import type { Viewer } from './viewer';
 
+export type AnyViewer = Pick<Viewer, keyof Viewer>;
+
 const RADIANS_PER_PIXEL = 0.005;
 const KEY_STEP = 0.1;
 
 /** Mouse, touch and keyboard moves of the camera. */
-export function bindControls(canvas: HTMLCanvasElement, viewer: () => Viewer, onFocus: () => void): void {
+export function bindControls(canvas: HTMLCanvasElement, viewer: () => AnyViewer, onFocus: () => void): () => void {
+  // A new canvas takes new listeners: the old ones, those of the window too, have to go.
+  const bound = new AbortController();
+  const { signal } = bound;
   const pointers = new Map<number, { x: number; y: number; panning: boolean }>();
   // Screen pixels to units of the distance to the target.
-  const panScale = () => (2 * Math.tan(viewer().fovY / 2)) / canvas.clientHeight;
+  const panScale = () => viewer().spread / canvas.clientHeight;
   const panBy = (dx: number, dy: number) => viewer().move((pose) => pan(pose, -dx * panScale(), dy * panScale()));
 
   canvas.addEventListener('pointerdown', (event) => {
     canvas.setPointerCapture(event.pointerId);
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, panning: event.button === 2 || event.shiftKey });
-  });
+  }, { signal });
   const release = (event: PointerEvent) => pointers.delete(event.pointerId);
-  canvas.addEventListener('pointerup', release);
-  canvas.addEventListener('pointercancel', release);
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+  canvas.addEventListener('pointerup', release, { signal });
+  canvas.addEventListener('pointercancel', release, { signal });
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault(), { signal });
 
   canvas.addEventListener('pointermove', (event) => {
     const pointer = pointers.get(event.pointerId);
@@ -38,7 +43,7 @@ export function bindControls(canvas: HTMLCanvasElement, viewer: () => Viewer, on
     }
     pointer.x = event.clientX;
     pointer.y = event.clientY;
-  });
+  }, { signal });
 
   canvas.addEventListener(
     'wheel',
@@ -47,12 +52,12 @@ export function bindControls(canvas: HTMLCanvasElement, viewer: () => Viewer, on
       // A trackpad pinch arrives as a wheel with ctrlKey and small deltas.
       viewer().move((pose) => dolly(pose, event.deltaY * (event.ctrlKey ? 0.01 : 0.001)));
     },
-    { passive: false },
+    { passive: false, signal },
   );
 
   canvas.addEventListener('dblclick', (event) => {
     void viewer().focusAt(event.offsetX / canvas.clientWidth, event.offsetY / canvas.clientHeight).then(onFocus);
-  });
+  }, { signal });
 
   const keys: Record<string, Parameters<Viewer['move']>[0]> = {
     ArrowLeft: (pose) => orbit(pose, -KEY_STEP, 0),
@@ -70,5 +75,6 @@ export function bindControls(canvas: HTMLCanvasElement, viewer: () => Viewer, on
     if (!change || inControl || event.metaKey || event.ctrlKey || event.altKey) return;
     event.preventDefault();
     viewer().move(change);
-  });
+  }, { signal });
+  return () => bound.abort();
 }

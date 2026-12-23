@@ -1,9 +1,9 @@
 import { demos } from './scene/demos';
 import { loadGltf } from './scene/gltf';
 import type { SceneData, Vec3 } from './types';
-import { bindControls } from './ui/controls';
+import { bindControls, type AnyViewer } from './ui/controls';
 import { frameBounds, lensRadiusFor } from './ui/orbit';
-import { Viewer, type Status, type View } from './ui/viewer';
+import type { Callbacks, Status, View } from './ui/viewer';
 
 const DEFAULT_SCENE = 'nature-morte';
 // Positions of the aperture slider, 0 being closed.
@@ -20,7 +20,7 @@ const number = (value: number, digits = 0) =>
 const degrees = (radians: number) => (radians * 180) / Math.PI;
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-const canvas = element<HTMLCanvasElement>('view');
+let canvas = element<HTMLCanvasElement>('view');
 const panel = element('panel');
 const toggle = element<HTMLButtonElement>('toggle');
 const sceneSelect = element<HTMLSelectElement>('scene');
@@ -67,15 +67,54 @@ function showStatus(status: Status): void {
 }
 
 async function start(): Promise<void> {
+  // Without `navigator.gpu` there is nothing to try, so nothing to download either.
+  const forced = new URLSearchParams(location.search).get('moteur') === 'webgl';
+  let engine: 'WebGPU' | 'WebGL2' = forced || !navigator.gpu ? 'WebGL2' : 'WebGPU';
+  let unbind = () => {};
+  const bind = () => {
+    unbind();
+    unbind = bindControls(canvas, () => viewer, showLens);
+  };
+
+  /** A canvas keeps the context it gave: a new viewer may need a new element. */
+  const renewCanvas = () => {
+    const next = canvas.cloneNode() as HTMLCanvasElement;
+    const focused = document.activeElement === canvas;
+    canvas.replaceWith(next);
+    canvas = next;
+    unbind();
+    if (focused) canvas.focus();
+  };
+
   // A lost device ends its viewer: what the old one still has to say is ignored.
   let generation = 0;
-  const createViewer = () => {
+  // By engine: when its device was last replaced after a loss.
+  const recoveredAt = { WebGPU: -Infinity, WebGL2: -Infinity };
+  // Each engine is downloaded only when asked for.
+  const createViewer = async (): Promise<AnyViewer> => {
     const mine = ++generation;
-    return Viewer.create(canvas, {
+    const callbacks: Callbacks = {
       status: showStatus,
       error: (text) => mine === generation && complain(text),
       lost: () => void recover(),
-    });
+    };
+    let made: AnyViewer | undefined;
+    if (engine === 'WebGPU') {
+      try {
+        const { Viewer } = await import('./ui/viewer');
+        made = await Viewer.create(canvas, callbacks);
+      } catch (error) {
+        console.warn(error);
+        engine = 'WebGL2';
+        renewCanvas();
+      }
+    }
+    if (!made) {
+      const { GlViewer } = await import('./gl/viewer');
+      made = await GlViewer.create(canvas, callbacks);
+    }
+    write('engine', engine);
+    return made;
   };
   let viewer = await createViewer();
 
@@ -140,21 +179,24 @@ async function start(): Promise<void> {
     panel.inert = true;
     say('La carte graphique a été perdue.', { label: 'Recharger la page', run: () => location.reload() });
   };
-  let recoveredAt = -Infinity;
   async function recover(): Promise<void> {
     const { view, currentScene: scene } = viewer;
     viewer.dispose();
     generation++;
     request++;
-    if (performance.now() - recoveredAt < RETRY_AFTER_MS) return giveUp();
+    if (performance.now() - recoveredAt[engine] < RETRY_AFTER_MS) {
+      if (engine === 'WebGL2') return giveUp();
+      engine = 'WebGL2';
+    } else recoveredAt[engine] = performance.now();
     say(RECOVERING);
+    renewCanvas();
     try {
       viewer = await createViewer();
     } catch (error) {
       console.warn(error);
       return giveUp();
     }
-    recoveredAt = performance.now();
+    bind();
     viewer.update({ denoise: denoise.checked });
     if (pending) await open(pending.label, pending.load);
     else if (scene) await open(sceneSelect.selectedOptions[0]!.text, async () => scene, view);
@@ -180,7 +222,8 @@ async function start(): Promise<void> {
         min[i % 3] = Math.min(min[i % 3]!, value);
         max[i % 3] = Math.max(max[i % 3]!, value);
       });
-      scene.camera = frameBounds(min, max, scene.camera.fovY, canvas.width / canvas.height);
+      // A narrower picture than 4:3 is widened by the viewer itself.
+      scene.camera = frameBounds(min, max, scene.camera.fovY, Math.max(canvas.width / canvas.height, 4 / 3));
       return scene;
     } finally {
       URL.revokeObjectURL(url);
@@ -271,7 +314,9 @@ async function start(): Promise<void> {
     if (panel.hidden) toggle.focus();
   });
 
-  bindControls(canvas, () => viewer, showLens);
+  // On a phone the panel would hide half of the picture.
+  showPanel(!matchMedia('(pointer: coarse), (max-width: 600px)').matches);
+  bind();
   await openDemo(new URLSearchParams(location.search).get('scene') ?? DEFAULT_SCENE);
 }
 
@@ -279,7 +324,7 @@ start().catch((error: unknown) => {
   console.warn(error);
   panel.hidden = toggle.hidden = true;
   say(
-    'Photon a besoin de WebGPU, que ce navigateur ne fournit pas. Ouvrez cette page avec une version récente de ' +
-      'Google Chrome ou de Microsoft Edge, accélération graphique activée.',
+    'Photon ne peut pas s’afficher : ce navigateur ne fournit ni WebGPU ni WebGL2. Ouvrez cette page avec une ' +
+      'version récente de Google Chrome, Microsoft Edge, Firefox ou Safari, accélération graphique activée.',
   );
 });

@@ -3,23 +3,17 @@ import { Denoiser } from '../post/denoiser';
 import { Display } from '../post/display';
 import { Oidn, type OidnRun } from '../post/oidn';
 import { Accumulator } from '../render/accumulator';
-import { cameraUniform } from '../render/camera';
-import { createPathQueues, PathTracer, type PathQueues } from '../render/path-tracer';
+import { createPathQueues, maxQueuePixels, PathTracer, type PathQueues } from '../render/path-tracer';
 import { createSceneGpu, type SceneGpu } from '../render/scene-gpu';
-import type { CameraDesc, EnvironmentDesc, SceneData } from '../types';
-import { blendWeight, nextSamples, nextScale, previewLevel, SCALES, traceSize } from './controller';
-import { ease, planarDepth, poseFrom, positionOf, type Pose } from './orbit';
+import type { EnvironmentDesc, SceneData } from '../types';
+import { BaseViewer, BLOOM, MAX_SAMPLES, MOVING_CLAMP, SETTLE_FRAMES } from './base-viewer';
+import { blendWeight, frameTime, MAX_TRACED_PIXELS, nextSamples, nextScale, PHONE_TRACED_PIXELS, previewLevel, SCALES, traceSize } from './controller';
+import type { Pose } from './orbit';
 
 // GPU milliseconds per frame, leaving the compositor its share of 16.7 ms.
 const BUDGET_MS = 14;
-const MAX_SAMPLES = 4096;
-// Denoised frames after the last change, so its history settles before accumulation starts.
-const SETTLE_FRAMES = 8;
 const FIRST_OIDN_SAMPLES = 64;
 const FADE_FRAMES = 20;
-const BLOOM = 0.03;
-// Indirect light clamp while moving only: the accumulated image stays unbiased.
-const MOVING_CLAMP = 10;
 const FULL = SCALES.length - 1;
 
 export interface Settings {
@@ -99,14 +93,9 @@ fn cubic(t: f32) -> vec4f {
   textureStore(output, id.xy, vec4f(mix(max(from_colour, vec3f(0.0)), to_colour, weight), 1.0));
 }`;
 
-export class Viewer {
-  readonly settings: Settings = { exposure: 0, lensRadius: 0, focusDistance: 1, denoise: true };
-  private scene?: SceneData;
+export class Viewer extends BaseViewer {
   private targets?: Targets;
   private environment?: Environment;
-  private goal: Pose = poseFrom([0, 0, 1], [0, 0, 0]);
-  private pose = this.goal;
-
   private readonly context: GPUCanvasContext;
   private readonly display: Display;
   private readonly denoiser: Denoiser;
@@ -115,15 +104,9 @@ export class Viewer {
   private readonly blendWeightBuffer: GPUBuffer;
   private readonly timing?: { querySet: GPUQuerySet; mark: GPUComputePipeline; slots: { resolve: GPUBuffer; read: GPUBuffer }[] };
   private readonly freeSlots = [0, 1];
-  /** Scene loads, resizes and environment changes run one after the other. */
-  private tasks: Promise<unknown> = Promise.resolve();
-  private waiting: (() => void)[] = [];
-
   // Change tracking.
   private settledFrames = 0;
   private resetHistory = true;
-  private redisplay = false;
-  private saveName?: string;
 
   // Adaptive load.
   private level = 2;
@@ -143,7 +126,6 @@ export class Viewer {
   private fade = 0;
   private cleanedShown = false;
   private lastTick = 0;
-  private stopped = false;
   private readonly observer: ResizeObserver;
 
   static async create(canvas: HTMLCanvasElement, callbacks: Callbacks): Promise<Viewer> {
@@ -153,7 +135,7 @@ export class Viewer {
     const device = await adapter.requestDevice({
       requiredFeatures: wanted.filter((feature) => adapter.features.has(feature)),
       requiredLimits: {
-        maxStorageBuffersPerShaderStage: 10,
+        maxStorageBuffersPerShaderStage: 9,
         maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
         maxBufferSize: adapter.limits.maxBufferSize,
       },
@@ -161,15 +143,19 @@ export class Viewer {
     // Compiled while the first scene loads. A failure is reported by the first tracer that waits for it.
     const kernels = PathTracer.compile(device);
     kernels.catch(() => undefined);
-    return new Viewer(device, canvas, callbacks, kernels);
+    const cap = matchMedia('(pointer: coarse)').matches ? PHONE_TRACED_PIXELS : MAX_TRACED_PIXELS;
+    const maxPixels = Math.min(cap, maxQueuePixels(device.limits.maxStorageBufferBindingSize));
+    return new Viewer(device, canvas, callbacks, kernels, maxPixels);
   }
 
   private constructor(
     private readonly device: GPUDevice,
-    private readonly canvas: HTMLCanvasElement,
-    private readonly callbacks: Callbacks,
+    canvas: HTMLCanvasElement,
+    callbacks: Callbacks,
     private readonly kernels: Promise<GPUComputePipeline[]>,
+    private readonly maxPixels: number,
   ) {
+    super(canvas, callbacks);
     this.context = canvas.getContext('webgpu')!;
     const format = navigator.gpu.getPreferredCanvasFormat();
     this.context.configure({ device, format, alphaMode: 'opaque' });
@@ -206,20 +192,6 @@ export class Viewer {
     requestAnimationFrame((now) => this.tick(now));
   }
 
-  get currentScene(): SceneData | undefined {
-    return this.scene;
-  }
-
-  get fovY(): number {
-    return this.scene!.camera.fovY;
-  }
-
-  get view(): View {
-    // The focus follows the eye: give it for where the eye is going.
-    const focusDistance = this.settings.focusDistance * (this.goal.distance / this.pose.distance);
-    return { pose: this.goal, settings: { ...this.settings, focusDistance } };
-  }
-
   /** Leaves the canvas to another viewer. */
   dispose(): void {
     this.stopped = true;
@@ -239,18 +211,10 @@ export class Viewer {
       const old = this.targets;
       this.environment?.destroy();
       this.environment = undefined;
-      this.scene = scene;
-      const { position, target, exposure, lensRadius, focusDistance } = scene.camera;
-      this.goal = this.pose = view?.pose ?? poseFrom(position, target);
-      Object.assign(this.settings, view?.settings ?? { exposure, lensRadius, focusDistance });
+      this.look(scene, view);
       this.swap(targets);
       old?.gpu.destroy();
     });
-  }
-
-  /** Resolves once a frame of the accumulated image is done on the GPU, so on screen. */
-  drawn(): Promise<void> {
-    return new Promise((resolve) => this.waiting.push(resolve));
   }
 
   setEnvironment(description: EnvironmentDesc): Promise<void> {
@@ -269,17 +233,6 @@ export class Viewer {
     });
   }
 
-  update(changes: Partial<Settings>): void {
-    Object.assign(this.settings, changes);
-    const onlyExposure = Object.keys(changes).every((key) => key === 'exposure');
-    if (onlyExposure) this.redisplay = true;
-    else this.invalidate(true);
-  }
-
-  move(change: (pose: Pose) => Pose): void {
-    this.goal = change(this.goal);
-  }
-
   /** Focuses on what is seen at (u, v), (0, 0) being the top left. Null on the sky. */
   async focusAt(u: number, v: number): Promise<number | null> {
     const tracer = this.targets?.tracers[this.settledFrames < SETTLE_FRAMES ? this.level : FULL];
@@ -293,21 +246,7 @@ export class Viewer {
     await buffer.mapAsync(GPUMapMode.READ);
     const distance = new Float32Array(buffer.getMappedRange())[0]!;
     buffer.destroy();
-    if (distance <= 0) return null;
-    const focusDistance = planarDepth(distance, u, v, this.fovY, width / height);
-    this.update({ focusDistance });
-    return focusDistance;
-  }
-
-  savePng(name: string): void {
-    this.saveName = name;
-    this.redisplay = true;
-  }
-
-  private queue(task: () => Promise<void>): Promise<void> {
-    const run = this.tasks.then(task);
-    this.tasks = run.catch(() => undefined);
-    return run;
+    return this.focusOn(distance, u, v);
   }
 
   private resize(): void {
@@ -321,7 +260,7 @@ export class Viewer {
   }
 
   private async createTargets(gpu: SceneGpu, canvasWidth: number, canvasHeight: number): Promise<Targets> {
-    const [width, height] = traceSize(canvasWidth, canvasHeight, 1).trace;
+    const [width, height] = traceSize(canvasWidth, canvasHeight, 1, this.maxPixels).trace;
     const tracers: (PathTracer | undefined)[] = SCALES.map(() => undefined);
     const queues = createPathQueues(this.device, width * height);
     tracers[FULL] = await PathTracer.create(this.device, gpu, width, height, { kernels: this.kernels, queues });
@@ -364,8 +303,7 @@ export class Viewer {
     [old.picture, old.from, old.cleaned].forEach((texture) => texture.destroy());
   }
 
-  /** Something in the picture changed: back to the preview, and restart accumulating. */
-  private invalidate(resetHistory: boolean): void {
+  protected invalidate(resetHistory: boolean): void {
     this.settledFrames = 0;
     this.resetHistory ||= resetHistory;
     this.targets?.accumulator.reset();
@@ -376,17 +314,6 @@ export class Viewer {
     this.nextOidn = FIRST_OIDN_SAMPLES;
   }
 
-  private camera(width: number, height: number): Float32Array {
-    const desc: CameraDesc = {
-      ...this.scene!.camera,
-      position: positionOf(this.pose),
-      target: this.pose.target,
-      lensRadius: this.settings.lensRadius,
-      focusDistance: this.settings.focusDistance,
-    };
-    return cameraUniform(desc, width, height);
-  }
-
   private tick(now: number): void {
     if (this.stopped) return;
     requestAnimationFrame((next) => this.tick(next));
@@ -394,13 +321,7 @@ export class Viewer {
     this.lastTick = now;
     const targets = this.targets;
     if (!targets || document.hidden) return;
-    if (this.pose !== this.goal) {
-      // Focus stays on what it was on: it follows the eye.
-      const before = this.pose.distance;
-      this.pose = ease(this.pose, this.goal, seconds);
-      this.settings.focusDistance *= this.pose.distance / before;
-      this.invalidate(false);
-    }
+    this.follow(seconds);
     const slot = this.freeSlots.pop();
     if (slot === undefined) return;
 
@@ -590,10 +511,10 @@ export class Viewer {
     });
     const read = stamped ? this.timing!.slots[slot]!.read : undefined;
     const done = read
-      ? read.mapAsync(GPUMapMode.READ).then(() => {
+      ? Promise.all([clock, read.mapAsync(GPUMapMode.READ)]).then(([elapsed]) => {
           const [begin, end] = new BigUint64Array(read.getMappedRange());
           read.unmap();
-          return Number(end! - begin!) / 1e6;
+          return frameTime(Number(end! - begin!) / 1e6, elapsed);
         })
       : clock;
     done.then(
@@ -604,7 +525,6 @@ export class Viewer {
       // A lost device rejects the mapping; `lost` already says it.
       () => undefined,
     );
-    if (read) clock.catch(() => undefined);
   }
 
   private adapt(key: string, ms: number): void {
@@ -634,20 +554,5 @@ export class Viewer {
       height: rendered.height,
       picture,
     });
-  }
-
-  private download(): void {
-    const name = this.saveName;
-    if (!name) return;
-    this.saveName = undefined;
-    // In the same task as the submit, or the canvas is already presented and empty.
-    this.canvas.toBlob((blob) => {
-      if (!blob) return this.callbacks.error('L’image n’a pas pu être enregistrée.');
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(blob);
-      link.download = name;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href));
-    }, 'image/png');
   }
 }

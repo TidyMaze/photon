@@ -46,7 +46,7 @@
   </head>
   <body>
     <canvas id="view" tabindex="0" aria-label="Image de la scène. Flèches pour tourner, plus et moins pour s’approcher."></canvas>
-    <button id="toggle" type="button" aria-controls="panel" aria-expanded="true">Réglages (H)</button>
+    <button id="toggle" type="button" aria-controls="panel" aria-expanded="true">Réglages<span class="mouse"> (H)</span></button>
     <aside id="panel" class="card" aria-label="Réglages">
       <label for="scene">Scène</label>
       <select id="scene"></select>
@@ -72,6 +72,7 @@
       <div class="row"><button id="save" type="button">Enregistrer en PNG</button></div>
 
       <dl>
+        <dt>Moteur</dt><dd id="engine"></dd>
         <dt>Image</dt><dd id="picture"></dd>
         <dt>Échantillons</dt><dd id="samples">0</dd>
         <dt>Temps par image</dt><dd id="time"></dd>

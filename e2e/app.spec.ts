@@ -1,87 +1,9 @@
-import { Document, WebIO } from '@gltf-transform/core';
 import { expect, test, type Page } from '@playwright/test';
 import { PNG } from 'pngjs';
+import { blueSky, brightness, DEMOS, difference, drop, open, picture, samples, SLOW, slide, tetrahedron, waitForSamples, watchErrors } from './helpers';
 
 // The first load compiles the shaders, and the GPU is shared with whatever else runs.
 test.describe.configure({ timeout: 240_000 });
-const SLOW = { timeout: 150_000 };
-
-const DEMOS = ['nature-morte', 'materiaux', 'cornell', 'exterieur'];
-
-function watchErrors(page: Page): string[] {
-  const errors: string[] = [];
-  page.on('console', (message) => message.type() === 'error' && errors.push(message.text()));
-  page.on('pageerror', (error) => errors.push(error.message));
-  return errors;
-}
-
-const samples = async (page: Page) => Number(await page.locator('#samples').textContent());
-const waitForSamples = (page: Page, atLeast: number) =>
-  expect.poll(() => samples(page), SLOW).toBeGreaterThanOrEqual(atLeast);
-
-async function open(page: Page, scene = 'cornell'): Promise<void> {
-  await page.goto(`/?scene=${scene}`);
-  await expect(page.locator('#message')).toBeHidden(SLOW);
-  await waitForSamples(page, 1);
-}
-
-/** The picture without the panel, once it has `atLeast` samples. */
-async function picture(page: Page, atLeast = 48): Promise<PNG> {
-  await waitForSamples(page, atLeast);
-  await page.locator('#panel, #toggle').evaluateAll((all) => all.forEach((one) => (one.style.opacity = '0')));
-  const shot = PNG.sync.read(await page.screenshot());
-  await page.locator('#panel, #toggle').evaluateAll((all) => all.forEach((one) => (one.style.opacity = '')));
-  return shot;
-}
-
-/** Mean absolute difference of the colour channels, in 8-bit steps. */
-function difference(a: PNG, b: PNG): number {
-  expect([b.width, b.height]).toEqual([a.width, a.height]);
-  let sum = 0;
-  for (let i = 0; i < a.data.length; i++) if (i % 4 !== 3) sum += Math.abs(a.data[i]! - b.data[i]!);
-  return sum / (a.width * a.height * 3);
-}
-
-const brightness = (shot: PNG) => shot.data.reduce((sum, value, i) => (i % 4 === 3 ? sum : sum + value), 0) / (shot.width * shot.height * 3);
-
-async function slide(page: Page, id: string, value: number): Promise<void> {
-  await page.locator(`#${id}`).fill(String(value));
-}
-
-async function drop(page: Page, name: string, bytes: Uint8Array): Promise<void> {
-  const transfer = await page.evaluateHandle(
-    ([fileName, content]) => {
-      const data = new DataTransfer();
-      data.items.add(new File([Uint8Array.from(atob(content), (c) => c.charCodeAt(0))], fileName));
-      return data;
-    },
-    [name, Buffer.from(bytes).toString('base64')] as const,
-  );
-  await page.dispatchEvent('body', 'drop', { dataTransfer: transfer });
-}
-
-/** A red tetrahedron: 4 triangles. */
-async function tetrahedron(): Promise<Uint8Array> {
-  const document = new Document();
-  const buffer = document.createBuffer();
-  const attribute = (type: 'VEC3' | 'SCALAR', array: Float32Array<ArrayBuffer> | Uint16Array<ArrayBuffer>) =>
-    document.createAccessor().setType(type).setArray(array).setBuffer(buffer);
-  const primitive = document
-    .createPrimitive()
-    .setAttribute('POSITION', attribute('VEC3', new Float32Array([1, 1, 1, -1, -1, 1, -1, 1, -1, 1, -1, -1])))
-    .setIndices(attribute('SCALAR', new Uint16Array([0, 1, 3, 0, 2, 1, 0, 3, 2, 1, 2, 3])))
-    .setMaterial(document.createMaterial().setBaseColorFactor([0.8, 0.05, 0.05, 1]).setMetallicFactor(0));
-  const node = document.createNode().setMesh(document.createMesh().addPrimitive(primitive));
-  document.createScene().addChild(node);
-  return new WebIO().writeBinary(document);
-}
-
-/** A uniform blue sky, with flat scanlines. */
-function blueSky(): Uint8Array {
-  const [width, height] = [16, 8];
-  const header = Buffer.from(`#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${height} +X ${width}\n`);
-  return Buffer.concat([header, Buffer.from(Array.from({ length: width * height }, () => [20, 40, 220, 129]).flat())]);
-}
 
 for (const id of DEMOS) {
   test(`${id} opens without error and accumulates`, async ({ page }) => {
@@ -485,15 +407,27 @@ test('a lost device comes back with the same view and settings', async ({ page }
   expect(errors).toEqual([]);
 });
 
-test('a second loss right after offers to reload', async ({ page }) => {
+test('a second loss right after goes on with WebGL2', async ({ page }) => {
   const lose = await catchDevice(page);
+  const errors = watchErrors(page);
   await open(page);
+  await expect(page.locator('#engine')).toHaveText('WebGPU');
   await lose();
   await recovered(page, 2);
   await lose();
-  await expect(page.locator('#message-text')).toContainText('perdue', SLOW);
-  await expect(page.getByRole('button', { name: 'Recharger la page' })).toBeVisible();
+  await expect(page.locator('#engine')).toHaveText('WebGL2', SLOW);
+  await expect(page.locator('#message')).toBeHidden(SLOW);
+  expect(brightness(await picture(page, 8))).toBeGreaterThan(20);
   expect(await devices(page)).toBe(2);
+  // The new canvas takes the gestures.
+  const before = await picture(page, 16);
+  await page.mouse.move(400, 350);
+  await page.mouse.down();
+  await page.mouse.move(560, 380, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(1500);
+  expect(difference(before, await picture(page, 16))).toBeGreaterThan(2);
+  expect(errors).toEqual([]);
 });
 
 test('a loss while a scene is loading ends on that scene', async ({ page }) => {
@@ -532,8 +466,14 @@ test('a dropped sky survives a loss', async ({ page }) => {
   expect(await corner()).toBeGreaterThan(40);
 });
 
-test('without WebGPU the page says which browser to use', async ({ page }) => {
-  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined }));
+test('with neither WebGPU nor WebGL2 the page says which browser to use', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, 'gpu', { get: () => undefined });
+    const real = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...rest: unknown[]) {
+      return type === 'webgl2' ? null : (real as (...all: unknown[]) => unknown).call(this, type, ...rest);
+    } as typeof real;
+  });
   await page.goto('/');
   await expect(page.locator('#message-text')).toContainText('Google Chrome');
   await expect(page.locator('#panel')).toBeHidden();
@@ -542,6 +482,9 @@ test('without WebGPU the page says which browser to use', async ({ page }) => {
 test('on a phone the panel leaves most of the picture, with readable text and large enough targets', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await open(page);
+  // Closed at first, so that the picture is whole.
+  await expect(page.locator('#panel')).toBeHidden();
+  await page.getByRole('button', { name: /Réglages/ }).click();
   const panel = (await page.locator('#panel').boundingBox())!;
   expect(panel.height / 812).toBeLessThanOrEqual(0.45);
   expect(await page.locator('#panel').evaluate((node) => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(16);
