@@ -22,7 +22,7 @@ Prefix every private helper with the module name (`bvh_`, `bsdf_`, `env_`, `ligh
 | Module | Owns | Public functions |
 |---|---|---|
 | `common` | constants, frames, equirect, ray offset, luminance | see file |
-| `rng` | sampler state | `rng_init(pixel: vec2u, sample: u32)`, `rand1() -> f32`, `rand2() -> vec2f`, `rand3() -> vec3f` |
+| `rng` | sampler state | `rng_offset(sample: u32) -> vec2f` (subpixel offset of a sample, in pixels, the same everywhere), `rng_init(pixel: vec2u, sample: u32)`, `rand1() -> f32`, `rand2() -> vec2f`, `rand3() -> vec3f` |
 | `bvh` | group 0 bindings 0, 1 | `trace_closest(o, d, tmin, tmax) -> Hit`, `trace_any(o, d, tmin, tmax) -> bool`, `trace_hit_triangle() -> mat3x3f` (v0, e1, e2 of the last closest hit) |
 | `bsdf` | nothing | `bsdf_eval(m: Bsdf, wo, wi) -> vec4f` (rgb = f * abs(cos), a = pdf), `bsdf_sample(m: Bsdf, wo, u: vec3f) -> BsdfSample`, `bsdf_albedo(m: Bsdf, wo) -> vec3f` |
 | `env` | group 0 bindings 6 to 9 | `env_radiance(d) -> vec3f`, `env_pdf(d) -> f32`, `env_sample(u: vec3f) -> EnvSample` |
@@ -42,7 +42,7 @@ Prefix every private helper with the module name (`bvh_`, `bsdf_`, `env_`, `ligh
 | 6 | `uniform EnvParams` | rotation, intensity, map size, sun direction, sun cone, sun radiance |
 | 7 | `texture_2d<f32>` | environment map, rgba16float |
 | 8 | `sampler` | environment sampler, linear, repeat in u, clamp in v |
-| 9 | `storage array<vec2u>` | environment alias table: `bitcast(probability), alias index` per texel |
+| 9 | `storage array<vec2u>` | environment CDF: one entry per row, then one per texel: `bitcast(cumulated weight), search start` |
 | 10 | `texture_2d_array<f32>` | colour textures, rgba8unorm-srgb, mipmapped |
 | 11 | `texture_2d_array<f32>` | data textures (normal, roughness, metallic), rgba8unorm, mipmapped |
 | 12 | `sampler` | material sampler, trilinear, repeat |
@@ -72,7 +72,7 @@ The three guides describe the same first hit, whatever happens to the path after
 ## Frame pipeline
 
 1. `PathTracer.encode(encoder, frame)`: n samples per pixel into the four textures.
-2. `Accumulator`: unbiased running mean in rgba32float, for radiance, albedo and normal. Reset on any change of camera, scene or parameter.
+2. `Accumulator`: unbiased running mean in rgba32float, for radiance, albedo and normal. Reset on any change of camera, scene or parameter. Given the sequence index of a one sample frame, it also builds `picture`, the mean where each sample serves every pixel its filter reaches (`share.wgsl`, offsets from `rng_offset`): what a still camera shows without OIDN. Denoisers take `radiance`, whose pixels are independent.
 3. `Denoiser.encode(encoder, inputs) -> GPUTexture`: temporal reprojection + variance-guided a-trous filter, on albedo-demodulated radiance. Used while the camera moves and for the first frames after it stops.
 4. `Oidn`: when the camera is still, denoises the accumulated mean with its accumulated albedo and normal, on the same GPUDevice. Restarted at growing sample counts, aborted by any change.
 5. `Display.encode(encoder, source, target, settings)`: exposure, bloom, tone mapping (AgX), dithering, to the canvas.
@@ -104,9 +104,8 @@ same estimator as the WGSL, so both give nearly the same image sample for sample
 | Unit | Interface |
 |---|---|
 | `scene.ts` | `createGlScene(context, scene: SceneData): Promise<GlScene>`; `GlScene { inputs: Record<string, Texture>; values: Record<string, number \| ArrayLike<number>>; setEnvironment(desc): Promise<void>; destroy() }`, passed as they are to `draw` |
-| `tracer.ts` | `compileTracer(context): Promise<Program>`; `new GlTracer(context, program, width, height)`; `output: Target` with textures radiance, albedo, normal + roughness (`RGBA16F`), distance + material (`distanceFormat`), as the WebGPU tracer writes them; `render(scene, { camera, sample, samples?, clamp?, maxBounces? }, rows?)` the mean of `samples` (default 1) from `sample` on, radiance alpha = mean squared luminance of one sample, distance and material of the first; `destroy()` |
-| `accumulator.ts` | `GlAccumulator.create(context, width, height)`; `add(tracer.output, samples?)`, weighted by the samples it holds; `samples`; `radiance`, `albedo`, `normal`, `distance: Texture`; `reset()`; `destroy()` |
-| `load.ts` | `bands(from, load, height, remaining)`: the draws of a still submit. The load grows by rows of one sample, then by samples per draw (up to 8) once whole images fit; one count per image |
-| `denoiser.ts` | `GlDenoiser.create(context)`; `moving(inputs, camera, previousCamera, reset): Texture` (reprojection + a-trous on one sample); `still(accumulator): Texture` (a-trous on the mean, fading as the mean converges, in place of OIDN); `destroy()` |
+| `tracer.ts` | `compileTracer(context): Promise<Program>`; `new GlTracer(context, program, width, height)`; `output: Target` with textures radiance, albedo, normal + roughness (`RGBA16F`), distance + material (`distanceFormat`), as the WebGPU tracer writes them; `render(scene, { camera, sample, clamp?, maxBounces? }, rows?)` one sample, radiance alpha = its squared luminance; `destroy()` |
+| `accumulator.ts` | `GlAccumulator.create(context, width, height)`; `add(tracer.output)`, one sample; `samples`; `radiance` (independent pixels, for the denoisers), `picture` (shared mean: every sample serves the pixels its filter reaches, at the offset `rng_offset` of the rng module), `albedo`, `normal`, `distance: Texture`; `reset()`; `destroy()` |
+| `denoiser.ts` | `GlDenoiser.create(context)`; `moving(inputs, camera, previousCamera, reset): Texture` (reprojection + a-trous on one sample); `still(accumulator): Texture` (a-trous on the mean, fading to `picture` as the mean converges, in place of OIDN); `destroy()` |
 | `display.ts` | `GlDisplay.create(context)`; `draw(source: Texture, { exposure, bloom })` to the canvas; `destroy()` |
 | `viewer.ts` | `GlViewer.create(canvas, callbacks)`, with every public member of `Viewer` |

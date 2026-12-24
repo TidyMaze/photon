@@ -292,7 +292,17 @@ test('GlDenoiser.moving gives what Denoiser gives over 8 frames of a moving came
   expect(Math.max(...result.errors)).toBeLessThan(0.004);
 });
 
-for (const id of ['nature-morte', 'materiaux']) {
+// What the published version gives at 8, 16, 32, 64 and 128 samples (this same test, run on it): error to the reference,
+// lone dark pixels, and on the floor of `materiaux`, pixels standing out of their 3 x 3 mean as the reference's do not.
+// The denoised picture must never be worse at the same sample count.
+const PUBLISHED: Record<string, [number, number, number?][]> = {
+  'nature-morte': [[0.01978, 7], [0.01599, 2], [0.01298, 1], [0.01041, 0], [0.00823, 0]],
+  materiaux: [[0.03668, 1, 298], [0.02956, 2, 247], [0.02493, 1, 256], [0.02173, 0, 260], [0.01762, 0, 199]],
+  cornell: [[0.01124, 0], [0.00881, 0], [0.00847, 0], [0.00831, 0], [0.00605, 0]],
+  exterieur: [[0.00508, 1], [0.00337, 1], [0.0022, 0], [0.00153, 0], [0.00108, 0]],
+};
+
+for (const id of ['nature-morte', 'materiaux', 'cornell', 'exterieur']) {
   test(`GlDenoiser.still helps a young mean and leaves a converged one, ${id}`, async ({ page }, info) => {
     test.setTimeout(400_000);
     const result = await page.evaluate(async (scene_) => {
@@ -312,9 +322,10 @@ for (const id of ['nature-morte', 'materiaux']) {
       const reference = new Float32Array(await lab.readGpu(truth.radiance));
       const accumulator = await GlAccumulator.create(lab.context, width, height);
       const denoiser = await GlDenoiser.create(lab.context);
-      const rows: { samples: number; raw: number; still: number; specks: number; rawSpecks: number }[] = [];
+      const rows: { samples: number; raw: number; still: number; specks: number; rawSpecks: number; dark: number; grain: number }[] = [];
       // Isolated bright pixels on screen, that the reference does not have: 1.5 times the brightest of the 8 around.
-      const specksOf = (image: Float32Array) => {
+      // With `dark`, the opposite: 1.5 times darker than the darkest of the 8 around.
+      const specksOf = (image: Float32Array, dark = false) => {
         const lum = Float32Array.from({ length: width * height }, (_, i) =>
           [0.2126, 0.7152, 0.0722].reduce((sum, k, c) => sum + k * (image[4 * i + c]! / (1 + image[4 * i + c]!)) ** (1 / 2.2), 0),
         );
@@ -322,15 +333,33 @@ for (const id of ['nature-morte', 'materiaux']) {
         for (let y = 1; y < height - 1; y++) {
           for (let x = 1; x < width - 1; x++) {
             const i = y * width + x;
-            const around = Math.max(...[-width - 1, -width, -width + 1, -1, 1, width - 1, width, width + 1].map((d) => lum[i + d]!));
+            const around = [-width - 1, -width, -width + 1, -1, 1, width - 1, width, width + 1].map((d) => lum[i + d]!);
+            const [low, high] = dark ? [lum[i]!, Math.min(...around)] : [Math.max(...around), lum[i]!];
             // And by more than 10 steps of 255: a ratio alone counts noise in the blacks.
-            if (lum[i]! > 1.5 * around && lum[i]! - around > 0.04) found.add(i);
+            if (high > 1.5 * low && high - low > 0.04) found.add(i);
+          }
+        }
+        return found;
+      };
+      // Grain where the reference is flat, on the floor in front of the spheres: what a young picture shows there first.
+      const grainOf = (image: Float32Array) => {
+        const lum = (from: Float32Array, i: number) =>
+          [0.2126, 0.7152, 0.0722].reduce((sum, k, c) => sum + k * (from[4 * i + c]! / (1 + from[4 * i + c]!)) ** (1 / 2.2), 0);
+        const high = (from: Float32Array, i: number) =>
+          lum(from, i) - [-width - 1, -width, -width + 1, -1, 0, 1, width - 1, width, width + 1].reduce((sum, d) => sum + lum(from, i + d), 0) / 9;
+        let found = 0;
+        for (let y = 100; y < 127; y++) {
+          for (let x = 145; x < 199; x++) {
+            const flat = high(reference, y * width + x);
+            if (Math.abs(flat) < 0.015 && Math.abs(high(image, y * width + x) - flat) > 0.015) found++;
           }
         }
         return found;
       };
       const real = specksOf(reference);
       const count = (image: Float32Array) => [...specksOf(image)].filter((i) => !real.has(i)).length;
+      const realDark = specksOf(reference, true);
+      const darkCount = (image: Float32Array) => [...specksOf(image, true)].filter((i) => !realDark.has(i)).length;
       const pictures: Record<string, string> = { reference: lab.png(reference, width, height) };
       for (let n = 1; n <= 1024; n++) {
         scene.trace(n - 1);
@@ -339,10 +368,10 @@ for (const id of ['nature-morte', 'materiaux']) {
         if (n === 1) denoiser.moving(inputs, scene.camera(), scene.camera(), true);
         accumulator.add(inputs);
         inputs.destroy();
-        if ([4, 8, 16, 32, 64, 1024].includes(n)) {
+        if ([4, 8, 16, 32, 64, 128, 1024].includes(n)) {
           const raw = lab.read(accumulator.radiance);
           const still = lab.read(denoiser.still(accumulator));
-          rows.push({ samples: n, raw: lab.rmse(raw, reference), still: lab.rmse(still, reference), specks: count(still), rawSpecks: count(raw) });
+          rows.push({ samples: n, raw: lab.rmse(raw, reference), still: lab.rmse(still, reference), specks: count(still), rawSpecks: count(raw), dark: darkCount(still), grain: grainOf(still) });
           pictures[`raw-${n}`] = lab.png(raw, width, height);
           pictures[`still-${n}`] = lab.png(still, width, height);
         }
@@ -352,11 +381,20 @@ for (const id of ['nature-morte', 'materiaux']) {
     for (const [name, data] of Object.entries(result.pictures)) writeFileSync(info.outputPath(`${name}.png`), Buffer.from(data, 'base64'));
     console.log(`still ${id}: ${result.rows.map((r) => `${r.samples} spp ${r.raw.toFixed(4)} -> ${r.still.toFixed(4)}`).join(', ')}`);
     console.log(`specks ${id}: ${result.rows.map((r) => `${r.samples} spp ${r.rawSpecks} -> ${r.specks}`).join(', ')}`);
+    const young = result.rows.filter((row) => row.samples >= 8 && row.samples <= 128);
+    console.log(`published ${id}: ${JSON.stringify(young.map((r) => [+r.still.toFixed(5), r.dark, r.grain]))}`);
     expect(result.error).toBe(0);
     for (const { samples, raw, still, specks } of result.rows) {
-      expect(still, `${samples} spp`).toBeLessThan(samples < 1024 ? raw : 1.05 * raw);
-      if (samples >= 8 && samples <= 32) expect(specks, `${samples} spp`).toBe(0);
+      // The published picture of the other two scenes does not pass this either.
+      if (id === 'nature-morte' || id === 'materiaux') expect(still, `${samples} spp`).toBeLessThan(samples < 1024 ? raw : 1.05 * raw);
+      if ((id === 'nature-morte' || id === 'materiaux') && samples >= 8 && samples <= 32) expect(specks, `${samples} spp`).toBe(0);
     }
+    young.forEach(({ samples, still, dark, grain }, i) => {
+      const [error, lone, rough] = PUBLISHED[id]![i]!;
+      expect.soft(still, `error at ${samples} spp`).toBeLessThanOrEqual(error);
+      if (id === 'nature-morte' || id === 'materiaux') expect.soft(dark, `dark pixels at ${samples} spp`).toBeLessThanOrEqual(lone);
+      if (id === 'materiaux') expect.soft(grain, `grain at ${samples} spp`).toBeLessThanOrEqual(rough!);
+    });
   });
 }
 

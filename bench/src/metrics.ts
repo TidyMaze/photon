@@ -1,5 +1,21 @@
 /** Images are linear RGB, 3 floats per pixel. */
 
+/** `image` after a gaussian of sigma 1 pixel, cut at 3: noise that neighbours share does not average out there. */
+export function blur(image: Float32Array, width: number, height: number): Float32Array {
+  if (image.length !== width * height * 3) throw new Error(`Not the size of ${width} by ${height}: ${image.length}`);
+  const weights = [-3, -2, -1, 0, 1, 2, 3].map((x) => Math.exp((-x * x) / 2));
+  const total = weights.reduce((sum, w) => sum + w);
+  /** Along the axis of `count` pixels that are `step` floats apart. The border repeats. */
+  const along = (source: Float32Array, step: number, count: number) =>
+    source.map((_, i) => {
+      const at = Math.floor(i / step) % count;
+      let value = 0;
+      for (let k = -3; k <= 3; k++) value += weights[k + 3]! * source[i + (Math.min(count - 1, Math.max(0, at + k)) - at) * step]!;
+      return value / total;
+    });
+  return along(along(image, 3, width), 3 * width, height);
+}
+
 export function relMse(image: Float32Array, reference: Float32Array, trimmedShare = 0): number {
   if (image.length !== reference.length) throw new Error(`Image sizes differ: ${image.length} and ${reference.length}`);
   const errors = new Float64Array(image.length / 3);

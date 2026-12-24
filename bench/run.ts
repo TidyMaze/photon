@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join, resolve } from 'node:path';
 import { PNG } from 'pngjs';
 import { createServer } from 'vite';
-import { meanLuminance, median, relMse, slope, timeToError } from './src/metrics';
+import { blur, meanLuminance, median, relMse, slope, timeToError } from './src/metrics';
 import { assertSameSources, sourceHash } from './src/sources';
 import type { SceneMeta } from './web/common';
 
@@ -13,11 +13,13 @@ const ROOT = resolve(import.meta.dirname, '..');
 const OUT = join(ROOT, 'bench/out');
 const BLENDER = '/Applications/Blender.app/Contents/MacOS/Blender';
 const SCENES = ['cornell', 'materiaux', 'nature-morte', 'exterieur'];
-const VARIANTS = ['photon', 'photon-batched', 'three-wavefront', 'three-megakernel', 'cycles-metalrt'] as const;
+// `photon` is the mean of independent pixels, what its denoiser takes. `photon-shared` is what a still camera shows.
+const VARIANTS = ['photon', 'photon-shared', 'photon-batched', 'three-wavefront', 'three-megakernel', 'cycles-metalrt'] as const;
 type Variant = (typeof VARIANTS)[number];
 // The variants of an engine draw the same samples (equal errors in the smoke run): the error is measured once.
 const ERRORS_OF: Record<Variant, Variant> = {
   photon: 'photon',
+  'photon-shared': 'photon-shared',
   'photon-batched': 'photon',
   'three-wavefront': 'three-wavefront',
   'three-megakernel': 'three-wavefront',
@@ -109,6 +111,7 @@ function webLoad(page: Page, id: string, variant: Variant, scene: Scene) {
     height: PLAN.height,
     megakernel: variant === 'three-megakernel',
     samplesPerDispatch: variant === 'photon-batched' ? 4 : 1,
+    shared: variant === 'photon-shared',
   };
   return page.evaluate(
     async ([module, config]) => {
@@ -201,7 +204,13 @@ async function quality(base: string, id: string, variant: Variant, scene: Scene)
       meanLuminance: meanLuminance(reference),
       errors: PLAN.samples.map((samples) => {
         const image = readImage(imagePath(id, variant, String(samples)));
-        return { samples, relMse: relMse(image, reference), trimmed: relMse(image, reference, 0.001) };
+        const blurred = (of: Float32Array) => blur(of, PLAN.width, PLAN.height);
+        return {
+          samples,
+          relMse: relMse(image, reference),
+          trimmed: relMse(image, reference, 0.001),
+          blurred: relMse(blurred(image), blurred(reference)),
+        };
       }),
     };
   });
@@ -229,12 +238,16 @@ function sideBySide(id: string, scene: Scene, columns: Variant[]) {
 
 const spread = (values: number[]) => ({ median: median(values), min: Math.min(...values), max: Math.max(...values) });
 
+type Metric = 'relMse' | 'trimmed' | 'blurred';
+const each = <T>(of: (metric: Metric) => T) => ({ relMse: of('relMse'), trimmed: of('trimmed'), blurred: of('blurred') });
+
 /** Medians, time to a common error and efficiency, from the log alone. */
 // They go wherever the numbers go.
 const CAVEATS = [
   'Texture filtering: Photon picks a mip level from the ray footprint (0.0049 against 0.0060 of relMSE without it at 16 spp on exterieur, nothing clear elsewhere); three-gpu-pathtracer 0.0.31 reads level 0 bilinearly; Cycles has a texture cache on but generates no mip files by default, so it should read the full image (from its settings, not measured).',
   'Fresnel: three-gpu-pathtracer uses the Schlick approximation of the glTF specification, Photon and Cycles the exact dielectric one; glossy dark surfaces seen at 50 to 70 degrees are up to 13 % darker in three-gpu-pathtracer (nature-morte table).',
   'Each error is against the same engine own reference: a difference of shading model is neither rewarded nor punished.',
+  'Pixel filter: a gaussian of sigma 0.5 pixel in all three. Photon draws one offset per sample for the whole image, three and Cycles one per pixel. photon-shared gives each sample to every pixel the filter reaches, so its noise is shared between neighbours: against engines of one sample per pixel, `relMse` favours it, `blurred` (after a gaussian of 1 pixel) is the fairer column.',
 ];
 
 function summarize() {
@@ -245,7 +258,7 @@ function summarize() {
       const perfs = all.filter((r) => r.key.startsWith(`perf ${id} ${variant} `));
       const quality = all.find((r) => r.key === `quality ${id} ${ERRORS_OF[variant]}`);
       const msPerSample = median(perfs.map((r) => r.msPerSample));
-      const curve = (metric: 'relMse' | 'trimmed') =>
+      const curve = (metric: Metric) =>
         quality.errors.map((e: any) => ({ ms: e.samples * msPerSample, error: e[metric] }));
       return {
         variant,
@@ -259,19 +272,16 @@ function summarize() {
       };
     });
     // The error every engine reaches at its highest sample count.
-    const target = (metric: 'relMse' | 'trimmed') => Math.max(...rows.map((row) => row.errors.at(-1)[metric]));
+    const target = (metric: Metric) => Math.max(...rows.map((row) => row.errors.at(-1)[metric]));
     return {
       scene: id,
       triangles: (JSON.parse(readFileSync(join(OUT, 'scenes', `${id}.json`), 'utf8')) as Scene).triangles,
-      target: { relMse: target('relMse'), trimmed: target('trimmed') },
+      target: each(target),
       rows: rows.map(({ curve, ...row }) => ({
         ...row,
-        msToTarget: { relMse: timeToError(curve('relMse'), target('relMse')), trimmed: timeToError(curve('trimmed'), target('trimmed')) },
+        msToTarget: each((metric) => timeToError(curve(metric), target(metric))),
         // At 64 samples.
-        efficiency: {
-          relMse: 1 / (curve('relMse')[2].error * curve('relMse')[2].ms * 1e-3),
-          trimmed: 1 / (curve('trimmed')[2].error * curve('trimmed')[2].ms * 1e-3),
-        },
+        efficiency: each((metric) => 1 / (curve(metric)[2].error * curve(metric)[2].ms * 1e-3)),
       })),
     };
   });

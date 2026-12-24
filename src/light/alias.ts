@@ -1,4 +1,4 @@
-/** Vose's method. `table` is the content of binding 9: bitcast(probability), alias index. */
+/** Vose's method. `table`: bitcast(probability), alias index. */
 export function buildAliasTable(weights: Float32Array): { table: Uint32Array<ArrayBuffer>; total: number } {
   const count = weights.length;
   const total = weights.reduce((sum, weight) => sum + weight, 0);

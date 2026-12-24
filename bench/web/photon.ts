@@ -10,7 +10,7 @@ import { type Config, encodeImage, type Engine, fetchBytes, MAX_BOUNCES } from '
 const SAMPLES_PER_SYNC = 32;
 const REFERENCE_OFFSET = 1 << 20;
 
-export async function load({ glb, meta, width, height, samplesPerDispatch = 1 }: Config): Promise<Engine> {
+export async function load({ glb, meta, width, height, samplesPerDispatch = 1, shared = false }: Config): Promise<Engine> {
   const start = performance.now();
   const scene = await loadGltf(await fetchBytes(glb));
   scene.camera = meta.camera;
@@ -41,12 +41,13 @@ export async function load({ glb, meta, width, height, samplesPerDispatch = 1 }:
   const dispatch = (firstSample: number, samples: number) => {
     const encoder = device.createCommandEncoder();
     tracer.encode(encoder, { camera, firstSample, samples, maxBounces: MAX_BOUNCES, clamp: 0 });
-    accumulator.encode(encoder, tracer, samples);
+    accumulator.encode(encoder, tracer, samples, shared ? firstSample : undefined);
     device.queue.submit([encoder.finish()]);
   };
   const trace = async (from: number, count: number) => {
     for (let done = 0, waited = 0; done < count; ) {
-      const samples = Math.min(samplesPerDispatch, count - done);
+      // Each shared sample has its own offset: one per dispatch.
+      const samples = Math.min(shared ? 1 : samplesPerDispatch, count - done);
       dispatch(from + done, samples);
       done += samples;
       if (done - waited >= SAMPLES_PER_SYNC) {
@@ -80,7 +81,8 @@ export async function load({ glb, meta, width, height, samplesPerDispatch = 1 }:
       const bytesPerRow = width * 16;
       const pixels = device.createBuffer({ size: bytesPerRow * height, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       const encoder = device.createCommandEncoder();
-      encoder.copyTextureToBuffer({ texture: accumulator.radiance }, { buffer: pixels, bytesPerRow }, [width, height]);
+      const texture = shared ? accumulator.picture : accumulator.radiance;
+      encoder.copyTextureToBuffer({ texture }, { buffer: pixels, bytesPerRow }, [width, height]);
       device.queue.submit([encoder.finish()]);
       await pixels.mapAsync(GPUMapMode.READ);
       const image = encodeImage(new Float32Array(pixels.getMappedRange()), width * height);

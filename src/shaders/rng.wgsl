@@ -1,3 +1,4 @@
+//!use common
 // Owen-scrambled Sobol with padding (Burley 2020). Each draw is a new shuffled and scrambled group.
 var<private> rng_seed: u32;
 var<private> rng_index: u32;
@@ -64,4 +65,15 @@ fn rand2() -> vec2f {
 fn rand3() -> vec3f {
   let pair = rand2();
   return vec3f(pair, rand1());
+}
+
+// Offset of sample `sample` from the centre of each pixel, in pixels: a gaussian filter of radius 1.5. One for the whole
+// image, as temporal antialiasing does: drawn pixel by pixel, it dots every outline at low sample counts. Leaves the state
+// seeded for NO_HIT, which stands for a pixel that does not exist.
+fn rng_offset(sample: u32) -> vec2f {
+  rng_init(vec2u(NO_HIT), sample);
+  let jitter = rand2();
+  let radius = 0.5 * sqrt(-2.0 * log(1.0 - jitter.x * 0.98889));
+  let angle = 2.0 * PI * jitter.y;
+  return radius * vec2f(cos(angle), sin(angle));
 }

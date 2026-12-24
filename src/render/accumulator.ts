@@ -1,3 +1,5 @@
+import { shader } from '../shaders/compose';
+
 const NAMES = ['radiance', 'albedo', 'normal'] as const;
 
 export type AccumulatorInputs = Record<(typeof NAMES)[number], GPUTexture>;
@@ -21,6 +23,10 @@ ${NAMES.map((_, i) => `  textureStore(next${i}, id.xy, mix(textureLoad(mean${i},
 export class Accumulator {
   samples = 0;
   private current = 0;
+  private currentShared = 0;
+  private readonly shared: [GPUTexture, GPUTexture];
+  private readonly shareFrame: GPUBuffer;
+  private readonly sharePipeline: GPUComputePipeline;
   private readonly pairs: [GPUTexture, GPUTexture][];
   private readonly weight: GPUBuffer;
   private readonly pipeline: GPUComputePipeline;
@@ -40,6 +46,10 @@ export class Accumulator {
     this.weight = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const module = device.createShaderModule({ code: SHADER });
     this.pipeline = device.createComputePipeline({ layout: 'auto', compute: { module } });
+    this.shared = [texture(), texture()];
+    this.shareFrame = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const share = device.createShaderModule({ code: shader('share') });
+    this.sharePipeline = device.createComputePipeline({ layout: 'auto', compute: { module: share } });
   }
 
   get radiance(): GPUTexture {
@@ -54,8 +64,20 @@ export class Accumulator {
     return this.pairs[2]![this.current]!;
   }
 
-  /** Adds a frame that holds the mean of `samples` samples. */
-  encode(encoder: GPUCommandEncoder, inputs: AccumulatorInputs, samples: number): void {
+  /**
+   * The mean radiance to show without a denoiser: each sample serves every pixel its filter reaches, so much less noisy
+   * than `radiance`, but its noise is shared between pixels, which a denoiser cannot remove.
+   */
+  get picture(): GPUTexture {
+    return this.shared[this.currentShared]!;
+  }
+
+  /**
+   * Adds a frame that holds the mean of `samples` samples. `index`, its place in the sequence when the frame is a single
+   * sample, adds it to `picture` too.
+   */
+  encode(encoder: GPUCommandEncoder, inputs: AccumulatorInputs, samples: number, index?: number): void {
+    if (index !== undefined && samples !== 1) throw new Error('Only a frame of one sample can be shared');
     this.samples += samples;
     this.device.queue.writeBuffer(this.weight, 0, new Float32Array([samples / this.samples]));
     const next = 1 - this.current;
@@ -72,8 +94,30 @@ export class Accumulator {
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(Math.ceil(this.radiance.width / 8), Math.ceil(this.radiance.height / 8));
+    if (index !== undefined) this.share(pass, inputs.radiance, index);
     pass.end();
     this.current = next;
+  }
+
+  private share(pass: GPUComputePassEncoder, fresh: GPUTexture, index: number): void {
+    const data = new ArrayBuffer(16);
+    new Float32Array(data)[0] = 1 / this.samples;
+    new Uint32Array(data)[1] = index;
+    this.device.queue.writeBuffer(this.shareFrame, 0, data);
+    const next = 1 - this.currentShared;
+    const group = this.device.createBindGroup({
+      layout: this.sharePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.shareFrame } },
+        { binding: 1, resource: fresh.createView() },
+        { binding: 2, resource: this.shared[this.currentShared]!.createView() },
+        { binding: 3, resource: this.shared[next]!.createView() },
+      ],
+    });
+    pass.setPipeline(this.sharePipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(Math.ceil(fresh.width / 8), Math.ceil(fresh.height / 8));
+    this.currentShared = next;
   }
 
   /** The next frame replaces the mean. */
@@ -82,7 +126,8 @@ export class Accumulator {
   }
 
   destroy(): void {
-    this.pairs.flat().forEach((texture) => texture.destroy());
+    [...this.pairs.flat(), ...this.shared].forEach((texture) => texture.destroy());
     this.weight.destroy();
+    this.shareFrame.destroy();
   }
 }

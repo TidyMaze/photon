@@ -1,5 +1,4 @@
 import type { EnvironmentDesc, Vec3 } from '../types';
-import { buildAliasTable } from './alias';
 import { luminance } from './emitters';
 import { fromHalf, HALF_MAX, toHalf } from './half';
 import { parseHdr } from './hdr';
@@ -33,7 +32,7 @@ export interface PreparedEnvironment {
   height: number;
   /** RGBA half floats. */
   texels: Uint16Array<ArrayBuffer>;
-  /** Alias table, two words per texel. */
+  /** Binding 9: two words per row, then per texel. */
   table: Uint32Array<ArrayBuffer>;
   /** `EnvParams` in env.wgsl. */
   params: Float32Array<ArrayBuffer>;
@@ -76,14 +75,15 @@ export function uploadEnvironment(
 
 function encodeEnvironment(map: EnvironmentMap, sun: Sun, turns: number, intensity: number): PreparedEnvironment {
   const { width, height } = map;
-  const { texels, weights, scale } = encodeMap(map);
-  const { table, total } = buildAliasTable(weights);
+  const { texels, weights, scale, power } = encodeMap(map);
+  const { table, total } = buildCdf(weights, width, height);
 
   const sunRadiance: Vec3 = [sun.radiance[0] * intensity, sun.radiance[1] * intensity, sun.radiance[2] * intensity];
   const mapIntensity = intensity * scale;
   const sunPower = luminance(sunRadiance) * Math.PI * SUN_CHORD2;
-  const mapPower = total * mapIntensity;
-  const sunProbability = sunPower > 0 ? sunPower / (sunPower + mapPower) : 0;
+  const mapPower = power * mapIntensity;
+  // Counted three times its power: BSDF sampling finds the sky but hardly ever the sun.
+  const sunProbability = sunPower > 0 ? (3 * sunPower) / (3 * sunPower + mapPower) : 0;
   // `EnvParams` in env.wgsl.
   const params = new Float32Array([
     ...sun.direction, SUN_CHORD2,
@@ -96,8 +96,8 @@ function encodeEnvironment(map: EnvironmentMap, sun: Sun, turns: number, intensi
 function upload(device: GPUDevice, { width, height, texels, table, params }: PreparedEnvironment): Environment {
   const paramsBuffer = device.createBuffer({ size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(paramsBuffer, 0, params);
-  const aliasBuffer = device.createBuffer({ size: table.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  device.queue.writeBuffer(aliasBuffer, 0, table);
+  const cdfBuffer = device.createBuffer({ size: table.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(cdfBuffer, 0, table);
   const texture = device.createTexture({
     size: [width, height],
     format: 'rgba16float',
@@ -110,14 +110,58 @@ function upload(device: GPUDevice, { width, height, texels, table, params }: Pre
       6: { buffer: paramsBuffer },
       7: texture.createView(),
       8: device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat' }),
-      9: { buffer: aliasBuffer },
+      9: { buffer: cdfBuffer },
     },
     destroy() {
       paramsBuffer.destroy();
-      aliasBuffer.destroy();
+      cdfBuffer.destroy();
       texture.destroy();
     },
   };
+}
+
+/** Binding 9: cumulated weight of the rows, then of the texels of each row. A black map never reads them. */
+function buildCdf(weights: Float32Array, width: number, height: number) {
+  const table = new Uint32Array(2 * (height + width * height));
+  const floats = new Float32Array(table.buffer);
+  const rows = new Float64Array(height);
+  let total = 0;
+  for (let y = 0; y < height; y++) {
+    let row = 0;
+    for (let x = 0; x < width; x++) row += weights[y * width + x]!;
+    let sum = 0;
+    for (let x = 0; x < width; x++) {
+      sum += weights[y * width + x]!;
+      floats[2 * (height + y * width + x)] = row > 0 ? sum / row : (x + 1) / width;
+    }
+    guide(table, floats, height + y * width, width);
+    total += row;
+    rows[y] = total;
+  }
+  for (let y = 0; y < height; y++) floats[2 * y] = total > 0 ? rows[y]! / total : (y + 1) / height;
+  guide(table, floats, 0, height);
+  return { table, total };
+}
+
+/** Second word of entry `from + k`: the first entry of the run above (k - 1) / count. */
+function guide(table: Uint32Array, floats: Float32Array, from: number, count: number) {
+  let at = 0;
+  for (let k = 0; k < count; k++) {
+    while (at < count - 1 && floats[2 * (from + at)]! <= (k - 1) / count) at++;
+    table[2 * (from + k) + 1] = at;
+  }
+}
+
+/**
+ * MIS compensation (Karlik et al. 2019): what is no brighter than the mean is left to BSDF sampling.
+ * A map with nothing clearly above its mean keeps its weights.
+ */
+function compensate(texels: Uint16Array, weights: Float32Array, solidAngles: Float32Array, width: number, mean: number) {
+  if (!weights.some((_, i) => fromHalf(texels[4 * i + 3]!) > 1.01 * mean)) return;
+  for (let i = 0; i < weights.length; i++) {
+    texels[4 * i + 3] = toHalf(Math.max(fromHalf(texels[4 * i + 3]!) - mean, 0));
+    weights[i] = fromHalf(texels[4 * i + 3]!) * solidAngles[Math.floor(i / width)]!;
+  }
 }
 
 /**
@@ -140,10 +184,13 @@ function encodeMap({ width, height, data }: EnvironmentMap) {
   }
 
   const weights = new Float32Array(width * height);
+  const solidAngles = new Float32Array(height);
+  let power = 0;
   for (let y = 0; y < height; y++) {
     const up = Math.max(y - 1, 0) * width;
     const down = Math.min(y + 1, height - 1) * width;
     const solidAngle = ((2 * Math.PI) / width) * (Math.cos((Math.PI * y) / height) - Math.cos((Math.PI * (y + 1)) / height));
+    solidAngles[y] = solidAngle;
     for (let x = 0; x < width; x++) {
       const left = (x + width - 1) % width;
       const right = (x + 1) % width;
@@ -151,7 +198,9 @@ function encodeMap({ width, height, data }: EnvironmentMap) {
       const i = y * width + x;
       texels[4 * i + 3] = toHalf(0.125 * across(up) + 0.75 * across(y * width) + 0.125 * across(down));
       weights[i] = fromHalf(texels[4 * i + 3]!) * solidAngle;
+      power += weights[i]!;
     }
   }
-  return { texels, weights, scale };
+  compensate(texels, weights, solidAngles, width, power / (4 * Math.PI));
+  return { texels, weights, scale, power };
 }

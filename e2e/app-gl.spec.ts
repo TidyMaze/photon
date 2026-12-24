@@ -256,13 +256,13 @@ test('still samples start in thin bands, and no more than two submits wait for t
 });
 
 test.describe('a small picture', () => {
-  // Small enough for a fast GPU to hold several whole samples in one submit.
+  // Small enough for a fast GPU to hold several whole images in one submit.
   test.use({ viewport: { width: 200, height: 200 }, deviceScaleFactor: 1 });
 
-  test('takes several samples per draw, and counts each of them once', async ({ page }) => {
+  test('traces the sequence in order, and counts each sample once', async ({ page }) => {
     await page.addInitScript(() => {
-      const state = window as unknown as { most: number; end: number; holes: number };
-      Object.assign(state, { most: 0, end: 0, holes: 0 });
+      const state = window as unknown as { end: number; holes: number };
+      Object.assign(state, { end: 0, holes: 0 });
       const gl = WebGL2RenderingContext.prototype;
       const { getUniformLocation, uniform1uiv } = gl;
       const names = new WeakMap<WebGLUniformLocation, string>();
@@ -271,16 +271,13 @@ test.describe('a small picture', () => {
         if (location) names.set(location, name);
         return location;
       };
-      let first = 0;
       gl.uniform1uiv = function (this: WebGL2RenderingContext, location: WebGLUniformLocation | null, value: Uint32List) {
         const name = location && names.get(location);
-        const number = (value as number[])[0]!;
-        if (name === 'frame_sample') first = number;
-        if (name === 'frame_samples') {
-          // Each image starts where the last one ended.
-          if (first !== state.end && first + number !== state.end) state.holes++;
-          state.most = Math.max(state.most, number);
-          state.end = first + number;
+        if (name === 'frame_sample') {
+          // One sample per draw: a band of the image under way or the next one.
+          const number = (value as number[])[0]!;
+          if (number !== state.end && number + 1 !== state.end) state.holes++;
+          state.end = number + 1;
         }
         uniform1uiv.call(this, location, value as number[]);
       };
@@ -289,11 +286,10 @@ test.describe('a small picture', () => {
     await page.waitForTimeout(1500);
     await waitForSamples(page, 512);
     const seen = await page.evaluate(() => {
-      const { most, end, holes } = window as unknown as { most: number; end: number; holes: number };
-      return { most, end, holes, shown: Number(document.getElementById('samples')!.textContent) };
+      const { end, holes } = window as unknown as { end: number; holes: number };
+      return { end, holes, shown: Number(document.getElementById('samples')!.textContent) };
     });
-    console.log(`small picture: up to ${seen.most} samples per draw, ${seen.shown} shown, ${seen.end} traced`);
-    expect(seen.most).toBeGreaterThan(1);
+    console.log(`small picture: ${seen.shown} shown, ${seen.end} traced`);
     // Nothing but the preview and the first still image restarts the sequence.
     expect(seen.holes).toBeLessThanOrEqual(1);
     // At most the images not yet shown are ahead.

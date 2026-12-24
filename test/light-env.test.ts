@@ -53,7 +53,7 @@ function sunCone(steps: number): Vec3[] {
   });
 }
 
-/** Bindings 6 to 8, and the alias table for the shaders that sample. */
+/** Bindings 6 to 8, and the cumulated weights for the shaders that sample. */
 function bindings({ resources }: Environment, withAlias: boolean): Record<number, GPUBindingResource> {
   const used: Record<number, GPUBindingResource> = { 6: resources[6], 7: resources[7], 8: resources[8] };
   if (withAlias) used[9] = resources[9];
@@ -83,12 +83,16 @@ async function query(env: Environment, directions: Vec3[]) {
   return directions.map((_, n) => ({ radiance: [f[n * 4]!, f[n * 4 + 1]!, f[n * 4 + 2]!] as Vec3, pdf: f[n * 4 + 3]! }));
 }
 
-async function sample(env: Environment) {
+function random(): Float32Array {
   let state = 99;
-  const u = Float32Array.from({ length: SAMPLES * 4 }, () => {
+  return Float32Array.from({ length: SAMPLES * 4 }, () => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return (state >>> 8) / 2 ** 24;
   });
+}
+
+/** env_sample of each group of 4 numbers (the fourth unused). */
+async function sample(env: Environment, u = random()) {
   const code = `${shader('env')}
     @group(1) @binding(0) var<storage> u: array<vec4f>;
     @group(3) @binding(0) var<storage, read_write> out: array<EnvSample>;
@@ -121,7 +125,7 @@ const cases = [
 
 /** Integral over the sphere of f, the sun cone being integrated on its own. */
 async function integrate(env: Environment, sunOn: boolean, f: (d: Vec3, radiance: Vec3, pdf: number) => number[]) {
-  const sphere = grid(1024, 1024);
+  const sphere = grid(2048, 1024);
   const cone = sunOn ? sunCone(64) : [];
   const directions = [...sphere, ...cone];
   const values = await query(env, directions);
@@ -151,19 +155,26 @@ describe('env.wgsl', () => {
     expect(wrong.length).toBeLessThan(5);
   });
 
-  test.each(cases)('$name: the sampled irradiance converges to the brute force integral', async ({ map, sun }) => {
+  // What env_pdf leaves out is BSDF sampling's share, added here by brute force.
+  test.each(cases)('$name: light samples plus the part left out add up to the brute force integral', async ({ map, sun }) => {
     const irradiance = [0, 0, 0];
-    for (const s of await sample(await upload(map, sun))) {
+    const env = await upload(map, sun);
+    for (const s of await sample(env)) {
       if (s.pdf === 0) continue;
       const cos = Math.max(dot(s.dir, NORMAL), 0);
       s.radiance.forEach((c, k) => (irradiance[k]! += (c * cos) / s.pdf / SAMPLES));
     }
     const expected = [0, 0, 0];
     const sphere = grid(1024, 2048);
-    for (const d of sphere) {
+    const pdfs = await query(env, sphere);
+    sphere.forEach((d, n) => {
       const cos = Math.max(dot(d, NORMAL), 0);
-      for (let k = 0; k < 3; k++) expected[k]! += (lookup(map, d, k) * cos * 4 * Math.PI) / sphere.length;
-    }
+      for (let k = 0; k < 3; k++) {
+        const part = (lookup(map, d, k) * cos * 4 * Math.PI) / sphere.length;
+        expected[k]! += part;
+        if (pdfs[n]!.pdf === 0) irradiance[k]! += part;
+      }
+    });
     const coneIntegral = dot(SUN_DIR, NORMAL) * Math.PI * Math.sin(SUN_RADIUS) ** 2;
     irradiance.forEach((value, k) => expect(value / (expected[k]! + sun[k]! * coneIntegral)).toBeCloseTo(1, 2));
   });
@@ -191,6 +202,33 @@ describe('env.wgsl', () => {
     let irradiance = 0;
     for (const s of await sample(env)) irradiance += (s.radiance[2] * Math.max(dot(s.dir, NORMAL), 0)) / s.pdf / SAMPLES;
     expect(irradiance / (2 * Math.PI)).toBeCloseTo(1, 2);
+  });
+
+  // MIS compensation: what is no brighter than the mean is left to BSDF sampling.
+  test('light samples go only to what is brighter than the mean of the map', async () => {
+    const env = await upload(brightMap);
+    const bright = grid(64, 64).filter((d) => d[1] < -0.3);
+    expect((await query(env, bright)).filter((s) => s.pdf !== 0)).toEqual([]);
+  });
+
+  // Stratified numbers must give stratified directions, which a table that jumps between texels does not.
+  test('light samples move down the map as their second number grows', async () => {
+    const u = new Float32Array(SAMPLES * 4);
+    for (let n = 0; n < 1024; n++) u.set([0.3, (n + 0.5) / 1024, 0.9], 4 * n);
+    const heights = (await sample(await upload(brightMap), u)).slice(0, 1024).map((s) => s.dir[1]);
+    expect(heights.filter((y, n) => n > 0 && y > heights[n - 1]! + 1e-6)).toEqual([]);
+    const sky = await createEnvironment(await gpuDevice(), { kind: 'constant', radiance: [1, 1, 1] });
+    const ys = (await sample(sky, u)).slice(0, 1024).map((s) => s.dir[1]);
+    ys.forEach((y, n) => expect(y).toBeCloseTo(1 - (2 * (n + 0.5)) / 1024, 3));
+  });
+
+  // BSDF sampling finds the sky but hardly ever the sun: light samples favour the sun beyond its share of the power.
+  test('a sun as powerful as the sky gets three light samples in four', async () => {
+    const chord2 = 4 * Math.sin(SUN_RADIUS / 2) ** 2;
+    const constant: Map = { width: 1, height: 1, data: new Float32Array([1, 1, 1]) };
+    const sun = 4 / chord2;
+    const samples = await sample(await upload(constant, [sun, sun, sun]));
+    expect(samples.filter((s) => inSun(s.dir)).length / SAMPLES).toBeCloseTo(0.75, 2);
   });
 
   test('a black environment gives zero pdfs, not NaN', async () => {

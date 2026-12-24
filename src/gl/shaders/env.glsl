@@ -5,7 +5,8 @@
 // then the turns of the map about +Y, its intensity and what turns the alpha of a texel into a pdf.
 uniform vec4 env_params[3];
 uniform sampler2D env_map;
-uniform highp usampler2D env_alias;
+// Cumulated weight of the rows, then of the texels of each row, both normalised. y: where to start looking.
+uniform highp usampler2D env_cdf;
 
 vec2 env_uv(vec3 d) {
   vec2 uv = dir_to_equirect(d);
@@ -39,18 +40,52 @@ vec3 env_sample_sun(vec2 u) {
   return frame_from_normal(env_params[0].xyz) * vec3(radial * cos(phi), radial * sin(phi), 1.0 - drop);
 }
 
-// u.xy pick a texel and a place inside it, coin accepts the texel or takes its alias.
-vec3 env_sample_map(vec2 u, float coin) {
-  uvec2 size = uvec2(textureSize(env_map, 0));
-  vec2 scaled = u * vec2(size);
-  uvec2 cell = min(uvec2(scaled), size - 1u);
-  vec2 jitter = fract(scaled);
-  uint index = cell.y * size.x + cell.x;
-  uvec2 entry = data_texel(env_alias, index).xy;
-  if (coin >= uintBitsToFloat(entry.x)) {
-    index = entry.y;
+uvec2 env_entry(uint i) {
+  uint width = uint(textureSize(env_cdf, 0).x);
+  return texelFetch(env_cdf, ivec2(i % width, i / width), 0).xy;
+}
+
+float env_cumulated(uint i) {
+  return uintBitsToFloat(env_entry(i).x);
+}
+
+// First of `count` entries above u. Entry k also holds the answer for u = (k - 1) / count, one cell of margin
+// for rounding, so the search spans the few entries the cell of u covers.
+uint env_search(uint from_, uint count, float u) {
+  uint cell = min(uint(u * float(count)), count - 1u);
+  uint low = env_entry(from_ + cell).y;
+  uint high = count - 1u;
+  if (cell + 2u < count) {
+    high = env_entry(from_ + cell + 2u).y;
   }
-  vec2 texel = vec2(float(index % size.x), float(index / size.x));
+  while (low < high) {
+    uint middle = (low + high) / 2u;
+    if (u < env_cumulated(from_ + middle)) {
+      high = middle;
+    } else {
+      low = middle + 1u;
+    }
+  }
+  return low;
+}
+
+// Where u falls inside entry i, so that its strata reach into the texel.
+float env_within(uint from_, uint i, float u) {
+  float below = 0.0;
+  if (i > 0u) {
+    below = env_cumulated(from_ + i - 1u);
+  }
+  return clamp((u - below) / (env_cumulated(from_ + i) - below), 0.0, 0.999999);
+}
+
+// Inversion of the cumulated weights: unlike an alias table it is monotonic, and keeps the sampler's stratification.
+vec3 env_sample_map(vec2 u) {
+  uvec2 size = uvec2(textureSize(env_map, 0));
+  uint row = env_search(0u, size.y, u.y);
+  uint start = size.y + row * size.x;
+  uint column = env_search(start, size.x, u.x);
+  vec2 jitter = vec2(env_within(start, column, u.x), env_within(0u, row, u.y));
+  vec2 texel = vec2(float(column), float(row));
   // Uniform in solid angle: uniform in cos(theta) between the edges of the row.
   vec2 edges = cos(PI * vec2(texel.y, texel.y + 1.0) / float(size.y));
   float theta = acos(clamp(mix(edges.x, edges.y, jitter.y), -1.0, 1.0));
@@ -59,6 +94,6 @@ vec3 env_sample_map(vec2 u, float coin) {
 
 EnvSample env_sample(vec3 u) {
   float split = env_params[1].w;
-  vec3 dir = u.z < split ? env_sample_sun(u.xy) : env_sample_map(u.xy, (u.z - split) / (1.0 - split));
+  vec3 dir = u.z < split ? env_sample_sun(u.xy) : env_sample_map(u.xy);
   return EnvSample(dir, env_pdf(dir), env_radiance(dir));
 }

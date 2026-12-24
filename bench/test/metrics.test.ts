@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { meanLuminance, median, relMse, slope, timeToError } from '../src/metrics';
+import { blur, meanLuminance, median, relMse, slope, timeToError } from '../src/metrics';
 
 const rgb = (...pixels: number[]) => new Float32Array(pixels.flatMap((v) => [v, v, v]));
 
@@ -39,5 +39,27 @@ describe('timing', () => {
   });
   it('averages Rec.709 luminance', () => {
     expect(meanLuminance(new Float32Array([1, 0, 0, 0, 1, 0]))).toBeCloseTo((0.2126 + 0.7152) / 2, 6);
+  });
+});
+
+describe('blur', () => {
+  // Gaussian of 1 pixel, cut at 3: what the eye does to noise that neighbours share.
+  const kernel = [-3, -2, -1, 0, 1, 2, 3].map((x) => Math.exp((-x * x) / 2));
+  const total = kernel.reduce((sum, k) => sum + k);
+  const at = (image: Float32Array, x: number, y: number, c = 0) => image[(y * 9 + x) * 3 + c]!;
+
+  it('leaves a flat image as it is, borders included', () => {
+    blur(rgb(...new Array(63).fill(2)), 9, 7).forEach((value) => expect(value).toBeCloseTo(2, 5));
+  });
+  it('spreads one bright pixel as the gaussian does, each channel on its own, and keeps its energy', () => {
+    const image = new Float32Array(9 * 9 * 3);
+    image[(4 * 9 + 4) * 3 + 1] = 100;
+    const out = blur(image, 9, 9);
+    expect(at(out, 5, 2, 1)).toBeCloseTo((100 * kernel[4]! * kernel[1]!) / total ** 2, 4);
+    expect(at(out, 5, 2, 0)).toBe(0);
+    expect(out.reduce((sum, v) => sum + v, 0)).toBeCloseTo(100, 4);
+  });
+  it('rejects an image that is not of that size', () => {
+    expect(() => blur(rgb(1, 2), 3, 1)).toThrow('size');
   });
 });

@@ -223,14 +223,9 @@ fn pathtrace_load(index: u32, path: ptr<function, Path>) -> vec2u {
 
 // A ray through the pixel: Gaussian filter of radius 1.5 pixels, thin lens.
 fn pathtrace_start(pixel: vec2u, index: u32) -> Path {
-  // One subpixel offset for the whole image, as temporal antialiasing does: drawn pixel by pixel, it dots
-  // every outline at low sample counts. NO_HIT stands for a pixel that does not exist.
-  rng_init(vec2u(NO_HIT), frame.firstSample + index);
-  let jitter = rand2();
+  let offset = rng_offset(frame.firstSample + index);
   rng_init(pixel, frame.firstSample + index);
-  let radius = 0.5 * sqrt(-2.0 * log(1.0 - jitter.x * 0.98889));
-  let angle = 2.0 * PI * jitter.y;
-  let uv = (vec2f(pixel) + 0.5 + radius * vec2f(cos(angle), sin(angle))) / vec2f(frame.size);
+  let uv = (vec2f(pixel) + 0.5 + offset) / vec2f(frame.size);
 
   let camera = frame.camera;
   var origin = camera.position;
@@ -548,7 +543,8 @@ fn pathtrace_scatter(path: ptr<function, Path>, surface: Surface, basis: mat3x3f
     return true;
   }
   let t = (*path).throughput;
-  let survival = min(max(t.r, max(t.g, t.b)), 0.95);
+  // Twice the throughput: dropping dim paths saves little time for the noise it adds.
+  let survival = min(2.0 * max(t.r, max(t.g, t.b)), 0.95);
   if (!(rand1() < survival)) {
     return false;
   }

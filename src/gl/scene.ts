@@ -42,17 +42,18 @@ export async function createGlScene(context: GlContext, scene: SceneData): Promi
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    let alias: Texture;
+    let cdf: Texture;
     try {
-      alias = dataTexture(context, gl.RG32UI, env.table);
+      // As wide as the map, or its extra row would not fit a card that the map fills.
+      cdf = dataTexture(context, gl.RG32UI, env.table, Math.max(DATA_WIDTH, env.width));
     } catch (error) {
       gl.deleteTexture(map.texture);
       throw error;
     }
     free('env_map');
-    free('env_alias');
+    free('env_cdf');
     inputs.env_map = map;
-    inputs.env_alias = alias;
+    inputs.env_cdf = cdf;
     values.env_params = env.params;
     const darkSky = desc.kind === 'constant' && desc.radiance.every((value) => value === 0);
     values.frame_envProbability = lampCount === 0 ? 1 : darkSky ? 0 : 0.5;
@@ -99,16 +100,16 @@ export async function createGlScene(context: GlContext, scene: SceneData): Promi
   };
 }
 
-/** Words of a storage buffer as a texture `DATA_WIDTH` texels wide, one texel per vec4u or vec2u. */
-function dataTexture(context: GlContext, format: GLenum, words: Uint32Array): Texture {
+/** Words of a storage buffer as a texture, one texel per vec4u or vec2u. */
+function dataTexture(context: GlContext, format: GLenum, words: Uint32Array, width = DATA_WIDTH): Texture {
   const channels = format === context.gl.RG32UI ? 2 : 4;
-  const height = Math.max(1, Math.ceil(words.length / channels / DATA_WIDTH));
+  const height = Math.max(1, Math.ceil(words.length / channels / width));
   let data = words;
-  if (words.length !== DATA_WIDTH * height * channels) {
-    data = new Uint32Array(DATA_WIDTH * height * channels);
+  if (words.length !== width * height * channels) {
+    data = new Uint32Array(width * height * channels);
     data.set(words);
   }
-  return createTexture(context, format, DATA_WIDTH, height, data);
+  return createTexture(context, format, width, height, data);
 }
 
 const BLIT = `uniform sampler2D source;

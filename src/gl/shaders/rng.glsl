@@ -1,3 +1,5 @@
+//!use common
+
 // Owen-scrambled Sobol with padding (Burley 2020). Each draw is a new shuffled and scrambled group.
 uint rng_seed;
 uint rng_index;
@@ -72,4 +74,14 @@ vec2 rand2() {
 vec3 rand3() {
   vec2 pair = rand2();
   return vec3(pair, rand1());
+}
+
+// The subpixel offset of sample `sample_`, one for the whole image: gaussian pixel filter of sigma 0.5, cut at 1.5
+// pixels. NO_HIT stands for a pixel that does not exist. Leaves the generator seeded for it: seed again after.
+vec2 rng_offset(uint sample_) {
+  rng_init(uvec2(NO_HIT), sample_);
+  vec2 jitter = rand2();
+  float radius = 0.5 * sqrt(-2.0 * log(1.0 - jitter.x * 0.98889));
+  float angle = 2.0 * PI * jitter.y;
+  return radius * vec2(cos(angle), sin(angle));
 }

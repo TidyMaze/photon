@@ -113,7 +113,7 @@ export class GlDenoiser {
       this.context,
       this.resolve,
       output,
-      { ...inputs, still_filtered: filtered.textures[0]!, still_prepared: prepared.textures[0]! },
+      { ...inputs, still_filtered: filtered.textures[0]!, still_prepared: prepared.textures[0]!, still_picture: accumulator.picture },
       values,
     );
     return output.textures[0]!;

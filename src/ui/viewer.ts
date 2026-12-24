@@ -406,8 +406,19 @@ export class Viewer extends BaseViewer {
     const { accumulator, width, height } = targets;
     const tracer = targets.tracers[FULL]!;
     const samples = Math.min(this.samplesPerFrame, MAX_SAMPLES - accumulator.samples);
-    tracer.encode(encoder, { camera: this.camera(width, height), firstSample: accumulator.samples, samples });
-    accumulator.encode(encoder, tracer, samples);
+    const camera = this.camera(width, height);
+    // `accumulator.picture` is on screen until OIDN's result is. Each of its samples has its own offset, so is traced and
+    // accumulated on its own, one submit each but the last: they share their uniforms.
+    const sharing = !this.settings.denoise || this.oidnBroken || !this.cleanedShown;
+    const each = sharing ? 1 : samples;
+    for (let done = 0; done < samples; done += each) {
+      const last = done + each >= samples;
+      const own = last ? encoder : this.device.createCommandEncoder();
+      const firstSample = accumulator.samples;
+      tracer.encode(own, { camera, firstSample, samples: each });
+      accumulator.encode(own, tracer, each, sharing ? firstSample : undefined);
+      if (!last) this.device.queue.submit([own.finish()]);
+    }
     return samples === this.samplesPerFrame ? `still ${samples}` : '';
   }
 
@@ -431,7 +442,7 @@ export class Viewer extends BaseViewer {
     }
     const weight = this.settings.denoise && this.preview ? blendWeight(accumulator.samples) : 1;
     // `picture` is kept up to date even at weight 1: the OIDN fade starts from it.
-    return this.blend(encoder, weight < 1 ? this.preview! : accumulator.radiance, accumulator.radiance, weight, picture);
+    return this.blend(encoder, weight < 1 ? this.preview! : accumulator.picture, accumulator.picture, weight, picture);
   }
 
   private blend(encoder: GPUCommandEncoder, a: GPUTexture, b: GPUTexture, weight: number, output: GPUTexture): GPUTexture {

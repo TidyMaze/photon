@@ -20,8 +20,10 @@ Drop a `.glb`, a self-contained `.gltf` or a `.hdr` file on the page to open it.
   numbers, so the tests compare both images. The page picks the engine by itself; `?moteur=webgl` forces WebGL2.
 - **BVH**: 8-wide compressed nodes, built in a worker by Rust compiled to WebAssembly SIMD.
 - **Materials**: GGX with visible normal sampling and energy compensation, clear coat, sheen, rough and nested glass.
-- **Light**: HDR maps, a physical sky with its sun, emissive triangles, combined by multiple importance sampling.
-- **Sampling**: Owen-scrambled Sobol sequences.
+- **Light**: HDR maps, a physical sky with its sun, emissive triangles, combined by multiple importance sampling. Rays aim
+  at what is brighter than the rest of the map, and leave the rest to the material.
+- **Sampling**: Owen-scrambled Sobol sequences. Once the camera is still, each sample serves every pixel its filter reaches,
+  not only its own.
 - **Denoising**: a spatio-temporal filter while the camera moves, Open Image Denoise once it is still (an edge-aware filter
   on WebGL2).
 - **Display**: thin lens, bloom, AgX tone mapping.

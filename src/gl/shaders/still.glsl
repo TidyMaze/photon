@@ -10,11 +10,16 @@ uniform sampler2D still_depth;
 uniform sampler2D still_filtered;
 // a: variance of the mean irradiance.
 uniform sampler2D still_prepared;
+// The shared mean: what the picture fades to, and far less noisy than `still_radiance`, the independent pixels.
+uniform sampler2D still_picture;
+// Its share of their variance, on the high side: the less noise, the less of the filter's change is trusted, and a
+// young mean that is trusted too much shows as grain.
+const float STILL_SHARED = 0.6;
 layout(location = 0) out vec4 out_color;
 
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  vec3 mean = texelFetch(still_radiance, p, 0).rgb;
+  vec3 mean = texelFetch(still_picture, p, 0).rgb;
   vec4 prepared = texelFetch(still_prepared, p, 0);
   vec3 filtered = texelFetch(still_filtered, p, 0).rgb;
   if (texelFetch(still_depth, p, 0).x < 0.0) {
@@ -22,25 +27,28 @@ void main() {
     return;
   }
   vec3 demodulator = max(texelFetch(still_albedo, p, 0).rgb, vec3(0.01));
-  // What the filter started from: the mean without its specks.
-  vec3 bounded = prepared.rgb * demodulator;
-  float change = luminance((filtered - bounded) / demodulator);
-  float noise = prepared.a;
+  // Against what the filter started from: the independent pixels without their specks.
+  float change = luminance(filtered / demodulator - prepared.rgb);
+  float noise = STILL_SHARED * prepared.a;
   // A change larger than the noise of the mean is blur, not denoising.
   float trust = clamp(STILL_TRUST * noise / (change * change + 1e-12), 0.0, 1.0);
   // A handful of samples does not know its own noise: they may all have missed the light.
   trust = max(trust, min(8.0 / float(still_samples * still_samples), 1.0));
-  vec3 color = mix(bounded, filtered, trust);
-  // The filter lowers the neighbours of a pixel it cannot touch, which then stands out on its own.
+  vec3 color = mix(mean, filtered, trust);
+  // A pixel must not stand out on its own: a lucky path spread over too few pixels, or the neighbours of a pixel the
+  // filter cannot touch, lowered. They show a mix of the two pictures, so both bound it.
   ivec2 edge = textureSize(still_filtered, 0) - 1;
   float brightest = 0.0;
+  float shared = 0.0;
   for (int i = 0; i < 9; i++) {
     if (i != 4) {
       ivec2 q = clamp(p + ivec2(i % 3, i / 3) - 1, ivec2(0), edge);
       brightest = max(brightest, luminance(texelFetch(still_filtered, q, 0).rgb));
+      shared = max(shared, luminance(texelFetch(still_picture, q, 0).rgb));
     }
   }
-  color *= min(1.0, brightest * (1.0 + float(still_samples) / 128.0) / max(luminance(color), 1e-6));
+  float limit = min(brightest, shared) * (1.0 + float(still_samples) / 128.0);
+  color *= min(1.0, limit / max(luminance(color), 1e-6));
   out_color = vec4(color, 1.0);
 }
 #else

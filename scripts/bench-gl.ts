@@ -1,6 +1,5 @@
 // A/B of the WebGL2 tracer's GPU time per sample in headless Chrome, a reference checkout against this one, interleaved.
 //   bun scripts/bench-gl.ts [--ref <checkout>] [--scenes cornell,exterieur] [--pairs 30] [--batch 8]
-//                           [--regen 1]: samples per draw of B (of both without --ref)
 //                           [--edits file.ts]: default export of [from, to] applied to the composed GLSL of B
 // Without --ref this is the A/A control.
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -16,7 +15,6 @@ const { values } = parseArgs({
     scenes: { type: 'string', default: 'cornell,materiaux,nature-morte,exterieur' },
     pairs: { type: 'string', default: '30' },
     batch: { type: 'string', default: '8' },
-    regen: { type: 'string', default: '1' },
     edits: { type: 'string' },
   },
 });
@@ -47,7 +45,6 @@ try {
       scene,
       pairs: Number(values.pairs),
       batch: Number(values.batch),
-      regen: Number(values.regen),
       edits,
       roots: [values.ref ? `/@fs${resolve(values.ref)}` : '', ''],
     });
@@ -59,9 +56,9 @@ try {
   rmSync(cacheDir, { recursive: true, force: true });
 }
 
-type Request = { scene: string; pairs: number; batch: number; regen: number; edits: [string, string][]; roots: string[] };
+type Request = { scene: string; pairs: number; batch: number; edits: [string, string][]; roots: string[] };
 
-async function measure({ scene: id, pairs, batch, regen, edits, roots }: Request) {
+async function measure({ scene: id, pairs, batch, edits, roots }: Request) {
   const [width, height, warmup] = [960, 720, 3];
   const load = (path: string) => import(path);
   const sides: { render(): number; read(): Float32Array; gl: WebGL2RenderingContext; times: number[] }[] = [];
@@ -98,14 +95,11 @@ async function measure({ scene: id, pairs, batch, regen, edits, roots }: Request
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, mean.radiance.texture, 0);
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
     };
-    // Without a reference both sides are this checkout: the same draws, so that only the edits differ.
-    const perDraw = index === 1 || !roots[0] ? regen : 1;
     const render = () => {
       const start = performance.now();
-      for (let done = 0; done < batch; done += perDraw) {
-        const count = Math.min(perDraw, batch - done);
-        tracer.render(scene, { camera, sample: mean.samples, samples: count });
-        mean.add(tracer.output, count);
+      for (let done = 0; done < batch; done++) {
+        tracer.render(scene, { camera, sample: mean.samples });
+        mean.add(tracer.output);
       }
       finish();
       return (performance.now() - start) / batch;

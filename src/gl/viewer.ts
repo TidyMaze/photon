@@ -6,7 +6,6 @@ import { GlAccumulator, HALF_FLOAT_MAX_SAMPLES } from './accumulator';
 import { createGl, createProgram, createTarget, draw, type GlContext, type Program, type Target, type Texture } from './context';
 import { GlDenoiser } from './denoiser';
 import { GlDisplay } from './display';
-import { bands } from './load';
 import { createGlScene, type GlScene } from './scene';
 import { compileTracer, GlTracer } from './tracer';
 
@@ -87,8 +86,6 @@ export class GlViewer extends BaseViewer {
   // Adaptive load: rows of one sample per still submit.
   private rows = 1;
   private row = 0;
-  /** Samples per draw of the image under way. */
-  private rowSamples = 1;
   private level = 0;
   private hold = 0;
   private submits: Submit[] = [];
@@ -323,14 +320,17 @@ export class GlViewer extends BaseViewer {
     }
     const tracer = targets.tracers[FULL]!;
     const camera = this.camera(width, height);
+    let left = this.rows;
     let whole = false;
-    const from = { row: this.row, samples: this.rowSamples };
-    for (const { first, count, samples, whole: last } of bands(from, this.rows, height, this.maxSamples - accumulator.samples)) {
-      tracer.render(scene, { camera, sample: accumulator.samples, samples }, { first, count });
-      this.row = last ? 0 : first + count;
-      this.rowSamples = samples;
-      if (!last) continue;
-      accumulator.add(tracer.output, samples);
+    while (left > 0 && accumulator.samples < this.maxSamples) {
+      const count = Math.min(left, height - this.row);
+      // One sample per image: each has its own offset, which the shared mean needs.
+      tracer.render(scene, { camera, sample: accumulator.samples }, { first: this.row, count });
+      this.row += count;
+      left -= count;
+      if (this.row < height) break;
+      this.row = 0;
+      accumulator.add(tracer.output);
       this.seen = tracer;
       whole = true;
     }
@@ -339,7 +339,7 @@ export class GlViewer extends BaseViewer {
 
   private compose(targets: Targets): Texture {
     const { accumulator, from, picture } = targets;
-    if (!this.settings.denoise) return accumulator.radiance;
+    if (!this.settings.denoise) return accumulator.picture;
     const cleaned = this.denoiser.still(accumulator);
     const weight = this.previewKept ? blendWeight(accumulator.samples * BLEND_SPEED) : 1;
     if (weight === 1) return cleaned;

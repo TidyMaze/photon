@@ -15,6 +15,8 @@ export interface Config {
   megakernel?: boolean;
   /** Photon only. */
   samplesPerDispatch?: number;
+  /** Photon only: the image is `Accumulator.picture`, as a still camera shows it, traced one sample at a time. */
+  shared?: boolean;
 }
 
 /** What both web engines offer to the runner. */

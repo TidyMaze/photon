@@ -1,4 +1,6 @@
 
+//!use round
+
 // Running mean of the tracer's frames, read from one target and written to the other.
 uniform float accumulate_weight;
 uniform sampler2D accumulate_radiance;
@@ -16,13 +18,6 @@ layout(location = 3) out vec4 out_distance;
 
 #ifdef ACCUMULATE_HALF
 uniform int accumulate_seed;
-
-// Phones may truncate to half floats: a mean rounded that way sinks, sample after sample. Rounding here, up as
-// often as the value lies between two half floats, keeps it right whatever the GPU does.
-vec4 accumulate_round(vec4 v, float u) {
-  vec4 ulp = exp2(max(floor(log2(max(abs(v), 1e-20))), -14.0) - 10.0);
-  return sign(v) * floor(abs(v) / ulp + u) * ulp;
-}
 #endif
 
 void main() {
@@ -40,13 +35,10 @@ void main() {
   }
   out_distance = vec4(distance_, 0.0, 0.0);
 #ifdef ACCUMULATE_HALF
-  uint h = uint(p.x) * 1664525u + uint(p.y) * 1013904223u + uint(accumulate_seed) * 2654435761u;
-  h = (h ^ (h >> 16)) * 0x7feb352du;
-  h = (h ^ (h >> 15)) * 0x846ca68bu;
-  float u = float(h >> 8) / 16777216.0;
-  out_radiance = accumulate_round(out_radiance, u);
-  out_albedo = accumulate_round(out_albedo, u);
-  out_normal = accumulate_round(out_normal, u);
-  out_distance = accumulate_round(out_distance, u);
+  float u = round_draw(p, accumulate_seed);
+  out_radiance = round_half(out_radiance, u);
+  out_albedo = round_half(out_albedo, u);
+  out_normal = round_half(out_normal, u);
+  out_distance = round_half(out_distance, u);
 #endif
 }
