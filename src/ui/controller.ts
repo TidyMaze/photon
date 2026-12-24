@@ -32,12 +32,24 @@ export function nextSamples(samples: number, ms: number, budget: number): number
 }
 
 // Unchanged frames still traced small, so that a pause in a drag does not switch the resolution.
-const HOLD_FRAMES = 2;
+export const HOLD_FRAMES = 2;
 
 /** Index in `SCALES` of a preview frame, the `unchanged`th since the last change. */
 export function previewLevel(unchanged: number, adapted: number): number {
   // The blend into the mean starts from this frame: stretched, its edges would stay as dots.
   return unchanged > HOLD_FRAMES ? SCALES.length - 1 : adapted;
+}
+
+/** A still preview frame of full size from this one on is also a sample of the mean. */
+export function joinsMean(unchanged: number): boolean {
+  return unchanged > HOLD_FRAMES;
+}
+
+// Short, and no step of the fade is larger than with the noisier mean and the 20 frames it replaces.
+export const FADE_SECONDS = 0.2;
+
+export function fadeAfter(fade: number, seconds: number): number {
+  return Math.min(1, fade + seconds / FADE_SECONDS);
 }
 
 /** Share of the accumulated mean in the picture, against the last denoised frame. */

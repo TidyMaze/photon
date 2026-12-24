@@ -1,3 +1,4 @@
+//!use common
 //!use rng
 
 // Every sample serves all the pixels its filter reaches. A frame of one sample per pixel is a regular grid of samples,
@@ -40,5 +41,7 @@ fn share_main(@builtin(global_invocation_id) id: vec3u) {
     }
     value = sum.rgb / sum.a;
   }
-  textureStore(share_next, q, mix(textureLoad(share_mean, q, 0), vec4f(value, 1.0), share_frame.weight));
+  // Alpha: the mean squared luminance, for the variance of this mean.
+  let lum = luminance(value);
+  textureStore(share_next, q, mix(textureLoad(share_mean, q, 0), vec4f(value, lum * lum), share_frame.weight));
 }

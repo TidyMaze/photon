@@ -1,7 +1,7 @@
 // Time to the same picture quality in WebGL2: the published tracer and its plain mean (A) against this one and its
 // shared mean (B), in headless Chrome. Twin of bench-converge.ts: frames interleaved by cumulated time, error to a
 // reference in display space, pixel by pixel and after a gaussian blur of 1 pixel. `shown` compares what each viewer
-// displays by default (denoised) at equal time.
+// displays by default (denoised) at equal time, `shownTime` the time it takes to reach A's error there.
 //   bun scripts/bench-gl-converge.ts --base <checkout for A> --reference <directory for the cached references>
 //                                    [--scenes cornell,exterieur] [--repeats 3] [--top 256]
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -223,9 +223,10 @@ async function measure({ scene: id, cached, repeats, top, base }: Request) {
         const target = run.a[at]!;
         const to = (error: 'pixel' | 'blur') => interpolate(run.b.map((p) => [p[error], p.time]), target[error]) / target.time;
         const shown = interpolate(run.b.map((p) => [p.time, p.shown]), target.time) / target.shown;
-        return { time: to('pixel'), timeBlur: to('blur'), shown };
+        const shownTime = interpolate(run.b.map((p) => [p.shown, p.time]), target.shown) / target.time;
+        return { time: to('pixel'), timeBlur: to('blur'), shown, shownTime };
       });
-      const keys = ['time', 'timeBlur', 'shown'] as const;
+      const keys = ['time', 'timeBlur', 'shown', 'shownTime'] as const;
       return [`at${level}`, Object.fromEntries(keys.map((key) => [key, +geometric(per.map((r) => r[key])).toFixed(3)]))];
     }),
   );

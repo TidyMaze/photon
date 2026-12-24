@@ -72,9 +72,9 @@ The three guides describe the same first hit, whatever happens to the path after
 ## Frame pipeline
 
 1. `PathTracer.encode(encoder, frame)`: n samples per pixel into the four textures.
-2. `Accumulator`: unbiased running mean in rgba32float, for radiance, albedo and normal. Reset on any change of camera, scene or parameter. Given the sequence index of a one sample frame, it also builds `picture`, the mean where each sample serves every pixel its filter reaches (`share.wgsl`, offsets from `rng_offset`): what a still camera shows without OIDN. Denoisers take `radiance`, whose pixels are independent.
-3. `Denoiser.encode(encoder, inputs) -> GPUTexture`: temporal reprojection + variance-guided a-trous filter, on albedo-demodulated radiance. Used while the camera moves and for the first frames after it stops.
-4. `Oidn`: when the camera is still, denoises the accumulated mean with its accumulated albedo and normal, on the same GPUDevice. Restarted at growing sample counts, aborted by any change.
+2. `Accumulator`: unbiased running mean in rgba32float, for radiance, albedo and normal. Reset on any change of camera, scene or parameter. Given the sequence index of a one sample frame, it also builds `picture`, the mean where each sample serves every pixel its filter reaches (`share.wgsl`, offsets from `rng_offset`), with their mean squared luminance in alpha: what a still camera shows without OIDN, and what corrects OIDN's result with it. Denoisers take `radiance`, whose pixels are independent.
+3. `Denoiser.encode(encoder, inputs) -> GPUTexture`: temporal reprojection + variance-guided a-trous filter, on albedo-demodulated radiance. Used while the camera moves and for the first frames after it stops: those of full size, from the third on, are also the first samples of the `Accumulator`, so they are traced with its sequence and no clamp.
+4. `Oidn`: when the camera is still, denoises the accumulated mean with its accumulated albedo and normal, on the same GPUDevice. Restarted at growing sample counts, aborted by any change. `Unbias` then moves its result back towards `picture` where the two differ by more than the noise of `picture`, and again as samples come in: that mix is what is shown.
 5. `Display.encode(encoder, source, target, settings)`: exposure, bloom, tone mapping (AgX), dithering, to the canvas.
 
 ## Tests

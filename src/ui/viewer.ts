@@ -2,18 +2,18 @@ import { createEnvironment, type Environment } from '../light/environment';
 import { Denoiser } from '../post/denoiser';
 import { Display } from '../post/display';
 import { Oidn, type OidnRun } from '../post/oidn';
+import { Unbias } from '../post/unbias';
 import { Accumulator } from '../render/accumulator';
 import { createPathQueues, maxQueuePixels, PathTracer, type PathQueues } from '../render/path-tracer';
 import { createSceneGpu, type SceneGpu } from '../render/scene-gpu';
 import type { EnvironmentDesc, SceneData } from '../types';
 import { BaseViewer, BLOOM, MAX_SAMPLES, MOVING_CLAMP, SETTLE_FRAMES } from './base-viewer';
-import { blendWeight, frameTime, MAX_TRACED_PIXELS, nextSamples, nextScale, PHONE_TRACED_PIXELS, previewLevel, SCALES, traceSize } from './controller';
+import { blendWeight, fadeAfter, joinsMean, frameTime, MAX_TRACED_PIXELS, nextSamples, nextScale, PHONE_TRACED_PIXELS, previewLevel, SCALES, traceSize } from './controller';
 import type { Pose } from './orbit';
 
 // GPU milliseconds per frame, leaving the compositor its share of 16.7 ms.
 const BUDGET_MS = 14;
 const FIRST_OIDN_SAMPLES = 64;
-const FADE_FRAMES = 20;
 const FULL = SCALES.length - 1;
 
 export interface Settings {
@@ -58,6 +58,7 @@ interface Targets {
   picture: GPUTexture;
   from: GPUTexture;
   cleaned: GPUTexture;
+  mixed: GPUTexture;
   destroyed: boolean;
 }
 
@@ -100,6 +101,7 @@ export class Viewer extends BaseViewer {
   private readonly display: Display;
   private readonly denoiser: Denoiser;
   private readonly oidn: Oidn;
+  private readonly unbias: Unbias;
   private readonly blendPipeline: GPUComputePipeline;
   private readonly blendWeightBuffer: GPUBuffer;
   private readonly timing?: { querySet: GPUQuerySet; mark: GPUComputePipeline; slots: { resolve: GPUBuffer; read: GPUBuffer }[] };
@@ -125,6 +127,7 @@ export class Viewer extends BaseViewer {
   private oidnBroken = false;
   private fade = 0;
   private cleanedShown = false;
+  private mixedAt = 0;
   private lastTick = 0;
   private readonly observer: ResizeObserver;
 
@@ -162,6 +165,7 @@ export class Viewer extends BaseViewer {
     this.display = new Display(device, format);
     this.denoiser = new Denoiser(device);
     this.oidn = new Oidn(device);
+    this.unbias = new Unbias(device);
     const module = device.createShaderModule({ code: BLEND });
     this.blendPipeline = device.createComputePipeline({ layout: 'auto', compute: { module } });
     this.blendWeightBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -285,6 +289,7 @@ export class Viewer extends BaseViewer {
       picture: texture(),
       from: texture(),
       cleaned: texture(),
+      mixed: texture(),
       destroyed: false,
     };
   }
@@ -300,7 +305,7 @@ export class Viewer extends BaseViewer {
     old.tracers.forEach((tracer) => tracer?.destroy());
     old.queues.forEach((queue) => queue.destroy());
     old.accumulator.destroy();
-    [old.picture, old.from, old.cleaned].forEach((texture) => texture.destroy());
+    [old.picture, old.from, old.cleaned, old.mixed].forEach((texture) => texture.destroy());
   }
 
   protected invalidate(resetHistory: boolean): void {
@@ -344,7 +349,7 @@ export class Viewer extends BaseViewer {
       [source, key] = this.encodeMoving(encoder, targets);
     } else {
       if (tracing) key = this.encodeStill(encoder, targets);
-      source = this.compose(encoder, targets);
+      source = this.compose(encoder, targets, seconds);
     }
     this.present(encoder, source, stamped ? slot : undefined);
     const submitted = performance.now();
@@ -371,7 +376,11 @@ export class Viewer extends BaseViewer {
     const { width, height } = tracer.radiance;
     const camera = this.camera(width, height);
     const previousCamera = this.previousCamera ?? camera;
-    tracer.encode(encoder, { camera, previousCamera, firstSample: this.movingSamples++, samples: 1, clamp: MOVING_CLAMP });
+    // A camera that has stopped: the frame is also a sample of the mean, so neither clamped nor out of its sequence.
+    const joins = level === FULL && this.settings.denoise && joinsMean(this.settledFrames);
+    const firstSample = joins ? targets.accumulator.samples : this.movingSamples++;
+    tracer.encode(encoder, { camera, previousCamera, firstSample, samples: 1, clamp: joins ? 0 : MOVING_CLAMP });
+    if (joins) targets.accumulator.encode(encoder, tracer, 1, firstSample);
     this.previousCamera = camera;
     if (!this.settings.denoise) {
       this.preview = tracer.radiance;
@@ -407,38 +416,42 @@ export class Viewer extends BaseViewer {
     const tracer = targets.tracers[FULL]!;
     const samples = Math.min(this.samplesPerFrame, MAX_SAMPLES - accumulator.samples);
     const camera = this.camera(width, height);
-    // `accumulator.picture` is on screen until OIDN's result is. Each of its samples has its own offset, so is traced and
-    // accumulated on its own, one submit each but the last: they share their uniforms.
-    const sharing = !this.settings.denoise || this.oidnBroken || !this.cleanedShown;
-    const each = sharing ? 1 : samples;
-    for (let done = 0; done < samples; done += each) {
-      const last = done + each >= samples;
+    // `accumulator.picture` is on screen, alone or mixed into OIDN's result. Each of its samples has its own offset, so is
+    // traced and accumulated on its own, one submit each but the last: they share their uniforms.
+    for (let done = 0; done < samples; done++) {
+      const last = done + 1 === samples;
       const own = last ? encoder : this.device.createCommandEncoder();
       const firstSample = accumulator.samples;
-      tracer.encode(own, { camera, firstSample, samples: each });
-      accumulator.encode(own, tracer, each, sharing ? firstSample : undefined);
+      tracer.encode(own, { camera, firstSample, samples: 1 });
+      accumulator.encode(own, tracer, 1, firstSample);
       if (!last) this.device.queue.submit([own.finish()]);
     }
     return samples === this.samplesPerFrame ? `still ${samples}` : '';
   }
 
-  /** The picture of a still camera: preview, then the mean, then the OIDN result. */
-  private compose(encoder: GPUCommandEncoder, targets: Targets): GPUTexture {
-    const { accumulator, picture, from, cleaned } = targets;
+  /** The picture of a still camera: preview, then the mean, then the OIDN result mixed with the mean. */
+  private compose(encoder: GPUCommandEncoder, targets: Targets, seconds: number): GPUTexture {
+    const { accumulator, picture, from, cleaned, mixed } = targets;
     if (this.oidnResult) {
       const size = [targets.width, targets.height];
       // The fade to the new result starts from what is on screen. One blend per submit: they share a uniform.
-      const shown = this.cleanedShown && this.fade === 1 ? cleaned : picture;
+      const shown = this.cleanedShown && this.fade === 1 ? mixed : picture;
       encoder.copyTextureToTexture({ texture: shown }, { texture: from }, size);
       encoder.copyTextureToTexture({ texture: this.oidnResult }, { texture: cleaned }, size);
       this.oidnResult = undefined;
       this.cleanedShown = true;
       this.fade = 0;
+      this.mixedAt = 0;
     }
     if (this.cleanedShown) {
-      this.fade = Math.min(1, this.fade + 1 / FADE_FRAMES);
-      if (this.fade === 1) return cleaned;
-      return this.blend(encoder, from, cleaned, this.fade, picture);
+      this.fade = fadeAfter(this.fade, seconds);
+      // The mean changes less and less: the mix is redone when it has an eighth more samples, not at each frame.
+      if (accumulator.samples >= this.mixedAt * 1.125) {
+        this.unbias.encode(encoder, cleaned, accumulator.picture, accumulator.samples, mixed);
+        this.mixedAt = accumulator.samples;
+      }
+      if (this.fade === 1) return mixed;
+      return this.blend(encoder, from, mixed, this.fade, picture);
     }
     const weight = this.settings.denoise && this.preview ? blendWeight(accumulator.samples) : 1;
     // `picture` is kept up to date even at weight 1: the OIDN fade starts from it.

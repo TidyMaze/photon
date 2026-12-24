@@ -115,6 +115,43 @@ describe('Oidn', () => {
     expect(rmse(out, image.clean)).toBeLessThan(rmse(image.noisy, image.clean) / 5);
   });
 
+  test('tiles share 32 pixels of context, not the 112 of the default: a third less to compute for the same picture', async () => {
+    await oidn.denoise(await inputs(scene(64, 48))).result;
+    const network = await oidn['network'];
+    expect(network!.getRuntimeInfo().lastExecution!.tileOverlap).toBe(32);
+  });
+
+  test('a picture of several tiles has no seam: along their borders it is the whole image pass', async () => {
+    const [width, height] = [640, 640];
+    const given = await inputs(scene(width, height));
+    await oidn.denoise(given).result;
+    const network = (await oidn['network'])!;
+    const tiled = await read((await oidn.denoise(given).result)!);
+    const { tileColumns, tileRows } = network.getRuntimeInfo().lastExecution!;
+    expect(tileColumns).toBeGreaterThan(1);
+    const [prepare, execute] = [network.prepareForImage.bind(network), network.tileExecute.bind(network)];
+    network.prepareForImage = (w, h, options) => prepare(w, h, { ...options, wholeImage: true });
+    network.tileExecute = (options) => execute({ ...options, wholeImage: true });
+    const whole = await read((await oidn.denoise(given).result)!);
+    Object.assign(network, { prepareForImage: prepare, tileExecute: execute });
+    expect(network.getRuntimeInfo().lastExecution!.tileCount).toBe(1);
+    const near = (at: number, size: number, tiles: number) =>
+      Array.from({ length: tiles - 1 }, (_, i) => Math.round(((i + 1) * size) / tiles)).some((border) => Math.abs(at + 0.5 - border) < 4);
+    const sum = [0, 0];
+    const count = [0, 0];
+    for (let i = 0; i < whole.length; i++) {
+      if (i % 4 === 3) continue;
+      const pixel = i >> 2;
+      const at = near(pixel % width, width, tileColumns!) || near(Math.floor(pixel / width), height, tileRows!) ? 0 : 1;
+      sum[at]! += (tiled[i]! - whole[i]!) ** 2;
+      count[at]!++;
+    }
+    const [seam, elsewhere] = sum.map((value, i) => Math.sqrt(value / count[i]!));
+    console.log(`${tileColumns} x ${tileRows} tiles: off the whole image pass by ${seam!.toFixed(4)} on the borders, ${elsewhere!.toFixed(4)} elsewhere`);
+    // A visible seam: tiles without overlap are far above this, the context they share far below.
+    expect(seam! - elsewhere!).toBeLessThan(0.005);
+  });
+
   test('abort resolves to null and the next call is not disturbed', async () => {
     const device = await gpuDevice();
     const image = scene(128, 96);

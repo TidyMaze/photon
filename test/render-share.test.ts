@@ -135,3 +135,20 @@ describe('a render', () => {
     accumulator.destroy();
   });
 });
+
+// What a weight between the picture and a denoised one needs: the variance of the picture, from its own samples.
+test('the alpha of the picture is the mean squared luminance of what each sample brought', async () => {
+  const device = await gpuDevice();
+  const accumulator = new Accumulator(device, 7, 7);
+  for (const [index, level] of [1, 3].entries()) {
+    const encoder = device.createCommandEncoder();
+    accumulator.encode(encoder, await frame(7, 7, () => level), 1, index);
+    device.queue.submit([encoder.finish()]);
+  }
+  const picture = await readTexture(accumulator.picture);
+  for (let i = 0; i < picture.length; i += 4) {
+    expect(picture[i]).toBeCloseTo(2, 4);
+    expect(picture[i + 3]).toBeCloseTo(5, 4);
+  }
+  accumulator.destroy();
+});

@@ -65,6 +65,15 @@ test('the default scene, from the denoised frame to the OIDN result, keeps its b
   expect(errors).toEqual([]);
 });
 
+test('between two results of OIDN the picture still follows the samples: it is shown mixed with their mean', async ({ page }) => {
+  await open(page);
+  // OIDN runs when the count doubles: none between 512 and 1024, and the result of 512 has long faded in by 700.
+  const early = await picture(page, 700);
+  const late = await picture(page, 900);
+  expect(await samples(page)).toBeLessThan(1024);
+  expect(difference(early, late)).toBeGreaterThan(0);
+});
+
 test.describe('at the full traced size', () => {
   test.use({ viewport: { width: 1211, height: 908 }, deviceScaleFactor: 2 });
   test('still frames stay short once the OIDN result is displayed', async ({ page }) => {

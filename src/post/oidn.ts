@@ -24,6 +24,9 @@ const WEIGHTS = `${import.meta.env.BASE_URL}assets/oidn/rt_hdr_calb_cnrm_large.t
 const BLOCK = 16;
 // The network works on multiples of this.
 const ALIGNMENT = 16;
+// Context each tile takes from its neighbours. The default, half the receptive field, has the network run on far more
+// pixels of the same image for a picture that does not differ to the eye, seams included.
+const TILE_OVERLAP = 32;
 const align = (size: number) => Math.ceil(size / ALIGNMENT) * ALIGNMENT;
 
 const BLOCKS_CODE = /* wgsl */ `
@@ -199,7 +202,7 @@ export class Oidn {
     const { width, height } = inputs;
     const padded = { width: align(width), height: align(height) };
     const network = await this.load();
-    await network.prepareForImage(padded.width, padded.height);
+    await network.prepareForImage(padded.width, padded.height, { tileOverlap: TILE_OVERLAP });
     const scale = await this.exposure(inputs.color);
     if (job.aborted) return null;
 
@@ -213,6 +216,7 @@ export class Oidn {
         albedo: { data: targets.albedo, ...padded },
         normal: { data: targets.normal, ...padded },
         scheduling: 'animation-frame',
+        tileOverlap: TILE_OVERLAP,
         done: ({ data }) => {
           this.dispatch(this.finish, [this.scale, data as GPUBuffer, targets.output], width, height);
           resolve(true);

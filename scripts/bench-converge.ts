@@ -3,7 +3,8 @@
 // the first is deterministic, the second is the median of frames of the two sides taken in turn.
 //   bun scripts/bench-converge.ts --base <checkout for A> [--scenes cornell,exterieur] [--ranges 2]
 //                                 [--reference ../reference] [--b <checkout for B>, this one if none] [--first 2]
-//                                 [--oidn]: the error of the OIDN result instead, what the viewer shows by default
+//                                 [--oidn]: the error of the OIDN result instead, for B mixed with the shared mean: what the
+//                                 viewer shows by default. The time of the denoiser itself is not counted.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { loadavg, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -109,8 +110,11 @@ async function measure({ scene: id, cached, ranges, first, base, b, oidn }: Requ
     const denoiser = oidn
       ? new ((await load(`${source}/src/post/oidn.ts`)) as typeof import('../src/post/oidn')).Oidn(device)
       : undefined;
-    // Only side B of the raw comparison shows the shared mean: OIDN takes independent pixels.
-    sides.push({ tracer, accumulator: new Accumulator(device, width, height), shares: index === 1 && !oidn, denoiser });
+    const unbias =
+      oidn && index === 1
+        ? new ((await load(`${source}/src/post/unbias.ts`)) as typeof import('../src/post/unbias')).Unbias(device)
+        : undefined;
+    sides.push({ tracer, accumulator: new Accumulator(device, width, height), shares: index === 1, denoiser, unbias });
   }
   type Side = (typeof sides)[number];
 
@@ -221,12 +225,18 @@ async function measure({ scene: id, cached, ranges, first, base, b, oidn }: Requ
     const [e, m] = [(h >> 10) & 31, h & 1023];
     return (h & 0x8000 ? -1 : 1) * (e ? 2 ** (e - 15) * (1 + m / 1024) : 2 ** -14 * (m / 1024));
   };
-  /** The OIDN result of the accumulated mean of `side`, with the inputs the viewer gives it. */
-  const clean = async (side: Side) => {
+  const mixed = device.createTexture({
+    size: [width, height],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+  });
+  /** The OIDN result of the accumulated mean of `side` after `samples`, with the inputs the viewer gives it. */
+  const clean = async (side: Side, samples: number) => {
     const { radiance: color, albedo, normal } = side.accumulator;
     const output = (await side.denoiser!.denoise({ color, albedo, normal, width, height }).result)!;
     const encoder = device.createCommandEncoder();
-    encoder.copyTextureToBuffer({ texture: output }, { buffer: readBuffer, bytesPerRow: width * 8 }, [width, height]);
+    const texture = side.unbias?.encode(encoder, output, side.accumulator.picture, samples, mixed) ?? output;
+    encoder.copyTextureToBuffer({ texture }, { buffer: readBuffer, bytesPerRow: width * 8 }, [width, height]);
     device.queue.submit([encoder.finish()]);
     await readBuffer.mapAsync(GPUMapMode.READ, 0, pixels * 8);
     const half = new Uint16Array(readBuffer.getMappedRange(0, pixels * 8));
@@ -246,7 +256,7 @@ async function measure({ scene: id, cached, ranges, first, base, b, oidn }: Requ
         costs.push(ms[1]! / ms[0]!);
         const at = points.indexOf(sample + 1);
         if (at < 0) continue;
-        for (const [index, side] of both.entries()) curves[index]![at]! += error(await clean(side)).pixel / ranges;
+        for (const [index, side] of both.entries()) curves[index]![at]! += error(await clean(side, sample + 1)).pixel / ranges;
       }
     }
     costs.sort((x, y) => x - y);

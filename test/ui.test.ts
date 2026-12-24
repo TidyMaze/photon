@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   blendWeight,
+  FADE_SECONDS,
+  fadeAfter,
+  HOLD_FRAMES,
+  joinsMean,
   fitView,
   frameTime,
   MAX_SAMPLES_PER_FRAME,
@@ -244,5 +248,23 @@ describe('the time of a preview frame', () => {
     // Safari: 0 to 0.2 ms for a whole frame.
     expect(frameTime(0, 21)).toBe(21);
     expect(frameTime(0.2, 21)).toBe(21);
+  });
+});
+
+describe('from the loading of a view to its OIDN picture', () => {
+  it('fades to it over the same time at any frame rate', () => {
+    expect(FADE_SECONDS).toBe(0.2);
+    for (const rate of [30, 60, 120]) {
+      let fade = 0;
+      for (let frame = 0; frame < rate * FADE_SECONDS - 1e-9; frame++) {
+        expect(fade).toBeLessThan(1);
+        fade = fadeAfter(fade, 1 / rate);
+      }
+      expect(fade).toBeCloseTo(1, 9);
+    }
+    expect(fadeAfter(0.9, 0.1)).toBe(1);
+  });
+  it('counts the preview frames of a camera that has stopped in the mean, not the first ones, which a drag can pause on', () => {
+    expect([1, HOLD_FRAMES, HOLD_FRAMES + 1, 8].map(joinsMean)).toEqual([false, false, true, true]);
   });
 });
