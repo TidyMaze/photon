@@ -1,4 +1,3 @@
-//!use common
 
 // Running mean of the tracer's frames, read from one target and written to the other.
 uniform float accumulate_weight;
@@ -28,10 +27,8 @@ vec4 accumulate_round(vec4 v, float u) {
 
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  vec3 radiance = texelFetch(accumulate_radiance, p, 0).rgb;
-  float lum = luminance(radiance);
-  // The alpha holds the mean squared luminance, for the variance of the mean. Bounded for half floats.
-  vec4 fresh = vec4(radiance, min(lum * lum, 65000.0));
+  // The alpha holds the mean squared luminance of a sample, for the variance of the mean.
+  vec4 fresh = texelFetch(accumulate_radiance, p, 0);
   out_radiance = mix(texelFetch(accumulate_mean_radiance, p, 0), fresh, accumulate_weight);
   out_albedo = mix(texelFetch(accumulate_mean_albedo, p, 0), texelFetch(accumulate_albedo, p, 0), accumulate_weight);
   out_normal = mix(texelFetch(accumulate_mean_normal, p, 0), texelFetch(accumulate_normal, p, 0), accumulate_weight);

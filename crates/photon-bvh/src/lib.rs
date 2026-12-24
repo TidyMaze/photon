@@ -1,6 +1,8 @@
 //! Binned SAH BVH2 collapsed into the 8-wide compressed BVH of Ylitie, Karras and Laine (2017).
 
 mod bvh2;
+mod reinsert;
+mod split;
 mod wide;
 
 use wasm_bindgen::prelude::*;
@@ -8,17 +10,28 @@ use wasm_bindgen::prelude::*;
 /// Wide levels from the root to a leaf. `bvh.wgsl` sizes its stack from it.
 pub const MAX_DEPTH: u32 = 24;
 
+/// Splits and reinsertion only below this: on a mesh of a million they cost load time and no ray got faster.
+pub const OPTIMISE_UP_TO: usize = 200_000;
+
 pub struct Bvh {
     /// 20 words per node.
     pub nodes: Vec<u32>,
-    /// 12 floats per triangle.
+    /// 12 floats per reference. A triangle split between leaves is stored once in each.
     pub triangles: Vec<f32>,
 }
 
 pub fn build(positions: &[f32], indices: &[u32]) -> Result<Bvh, String> {
     validate(positions, indices)?;
-    let tree = bvh2::build(positions, indices);
-    Ok(wide::collapse(&tree, positions, indices))
+    let mut tree = bvh2::build(positions, indices);
+    if indices.len() / 3 <= OPTIMISE_UP_TO {
+        reinsert::optimise(&mut tree);
+    }
+    let (bvh, depth) = wide::collapse(&tree, positions, indices);
+    if depth <= MAX_DEPTH {
+        return Ok(bvh);
+    }
+    // Reinsertion does not bound the depth: a tree the shader stack cannot hold is rebuilt without it.
+    Ok(wide::collapse(&bvh2::build(positions, indices), positions, indices).0)
 }
 
 fn validate(positions: &[f32], indices: &[u32]) -> Result<(), String> {

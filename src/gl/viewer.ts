@@ -6,6 +6,7 @@ import { GlAccumulator, HALF_FLOAT_MAX_SAMPLES } from './accumulator';
 import { createGl, createProgram, createTarget, draw, type GlContext, type Program, type Target, type Texture } from './context';
 import { GlDenoiser } from './denoiser';
 import { GlDisplay } from './display';
+import { bands } from './load';
 import { createGlScene, type GlScene } from './scene';
 import { compileTracer, GlTracer } from './tracer';
 
@@ -83,9 +84,11 @@ export class GlViewer extends BaseViewer {
   /** The tracer of the last whole image, whose distances a double tap reads. */
   private seen?: GlTracer;
 
-  // Adaptive load.
+  // Adaptive load: rows of one sample per still submit.
   private rows = 1;
   private row = 0;
+  /** Samples per draw of the image under way. */
+  private rowSamples = 1;
   private level = 0;
   private hold = 0;
   private submits: Submit[] = [];
@@ -320,16 +323,14 @@ export class GlViewer extends BaseViewer {
     }
     const tracer = targets.tracers[FULL]!;
     const camera = this.camera(width, height);
-    let left = this.rows;
     let whole = false;
-    while (left > 0 && accumulator.samples < this.maxSamples) {
-      const count = Math.min(left, height - this.row);
-      tracer.render(scene, { camera, sample: accumulator.samples }, { first: this.row, count });
-      this.row += count;
-      left -= count;
-      if (this.row < height) break;
-      this.row = 0;
-      accumulator.add(tracer.output);
+    const from = { row: this.row, samples: this.rowSamples };
+    for (const { first, count, samples, whole: last } of bands(from, this.rows, height, this.maxSamples - accumulator.samples)) {
+      tracer.render(scene, { camera, sample: accumulator.samples, samples }, { first, count });
+      this.row = last ? 0 : first + count;
+      this.rowSamples = samples;
+      if (!last) continue;
+      accumulator.add(tracer.output, samples);
       this.seen = tracer;
       whole = true;
     }

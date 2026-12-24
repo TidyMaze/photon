@@ -68,6 +68,13 @@ async function install() {
     /** The tracer's outputs as WebGL textures, in the order of a GlTracer target. */
     const copy = async () => {
       const data = await Promise.all([tracer.radiance, tracer.albedo, tracer.normal, tracer.depth].map(readGpu));
+      // A GlTracer gives the mean squared luminance in the alpha of its radiance.
+      const radiance = fromHalves(new Uint16Array(data[0]!));
+      for (let i = 0; i < radiance.length; i += 4) {
+        const lum = 0.2126 * radiance[i]! + 0.7152 * radiance[i + 1]! + 0.0722 * radiance[i + 2]!;
+        radiance[i + 3] = Math.min(lum * lum, 65000);
+      }
+      data[0] = halves(radiance).buffer;
       const textures = data.map((bytes, i) =>
         i < 3
           ? createTexture(context, gl.RGBA16F, width, height, new Uint16Array(bytes))
@@ -180,7 +187,9 @@ test('GlAccumulator keeps the mean and the mean squared luminance', async ({ pag
     const { GlAccumulator } = await lab.load('/src/gl/accumulator.ts');
     const { gl } = lab.context;
     const frame = (value: number, distance: number) => {
-      const rgba = (v: number) => lab.createTexture(lab.context, gl.RGBA16F, 2, 1, lab.halves([v, v, v, 1, 2 * v, 2 * v, 2 * v, 1]));
+      // Alpha: the mean squared luminance of the samples of the frame.
+      const rgba = (v: number) =>
+        lab.createTexture(lab.context, gl.RGBA16F, 2, 1, lab.halves([v, v, v, v * v, 2 * v, 2 * v, 2 * v, 4 * v * v]));
       const depth = lab.createTexture(lab.context, gl.RG32F, 2, 1, new Float32Array([distance, 3, -1, 0]));
       return { textures: [rgba(value), rgba(value / 4), rgba(value / 8), depth] };
     };

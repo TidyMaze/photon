@@ -1,6 +1,6 @@
 //! Top-down binned SAH build down to one triangle per leaf.
 
-use crate::MAX_DEPTH;
+use crate::{MAX_DEPTH, OPTIMISE_UP_TO};
 
 const BINS: usize = 16;
 
@@ -45,13 +45,15 @@ pub struct Node {
 pub struct Tree {
     /// Pre-order, empty for an empty mesh.
     pub nodes: Vec<Node>,
+    /// Triangle of each leaf. A split triangle comes more than once.
     pub order: Vec<u32>,
 }
 
+/// One reference to a triangle: all of it, or the part a box holds.
 #[derive(Clone, Copy)]
-struct Prim {
-    bounds: Aabb,
-    id: u32,
+pub struct Prim {
+    pub bounds: Aabb,
+    pub id: u32,
 }
 
 pub fn build(positions: &[f32], indices: &[u32]) -> Tree {
@@ -60,6 +62,9 @@ pub fn build(positions: &[f32], indices: &[u32]) -> Tree {
         .enumerate()
         .map(|(id, triangle)| Prim { bounds: bounds_of(positions, triangle), id: id as u32 })
         .collect();
+    if prims.len() <= OPTIMISE_UP_TO {
+        crate::split::presplit(&mut prims, positions, indices);
+    }
     let mut nodes = Vec::with_capacity(prims.len() * 2);
     if !prims.is_empty() {
         split(&mut nodes, &mut prims, 0, 0);
@@ -67,7 +72,6 @@ pub fn build(positions: &[f32], indices: &[u32]) -> Tree {
     Tree { nodes, order: prims.iter().map(|p| p.id).collect() }
 }
 
-/// Padded so that the GPU's rounding of the ray cannot slip past a flat box.
 fn bounds_of(positions: &[f32], triangle: &[u32]) -> Aabb {
     let mut bounds = Aabb::EMPTY;
     for &vertex in triangle {
@@ -75,6 +79,11 @@ fn bounds_of(positions: &[f32], triangle: &[u32]) -> Aabb {
         let point = [p[0], p[1], p[2], 0.0];
         bounds.grow(&Aabb { min: point, max: point });
     }
+    padded(bounds)
+}
+
+/// So that the GPU's rounding of the ray cannot slip past a flat box.
+pub fn padded(mut bounds: Aabb) -> Aabb {
     let largest = (0..3).fold(0f32, |m, axis| m.max(bounds.min[axis].abs()).max(bounds.max[axis].abs()));
     let pad = largest * 2f32.powi(-22) + 1e-30;
     for axis in 0..3 {

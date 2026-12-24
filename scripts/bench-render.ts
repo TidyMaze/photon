@@ -1,5 +1,5 @@
 // A/B of the path tracer's GPU time in headless Chrome, both variants interleaved frame by frame.
-//   bun scripts/bench-render.ts [--a variant.ts] [--b variant.ts] [--scenes cornell,exterieur] [--pairs 120] [--spp 1]
+//   bun scripts/bench-render.ts [--base checkout: A runs its tracer, scene upload and shaders] [--a variant.ts] [--b variant.ts] [--scenes cornell,exterieur] [--pairs 120] [--spp 1]
 //                               [--skip-b 0]: B starts that many samples further in the sequence, to see seed noise
 // Without --b this is the A/A control. A variant file exports default a `Variant` (scripts/bench-variant.ts).
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -12,6 +12,7 @@ import type { Variant } from './bench-variant';
 
 const { values } = parseArgs({
   options: {
+    base: { type: 'string' },
     a: { type: 'string' },
     b: { type: 'string' },
     scenes: { type: 'string', default: 'cornell,materiaux,nature-morte,exterieur' },
@@ -49,6 +50,7 @@ try {
       spp: Number(values.spp),
       skipB: Number(values['skip-b']),
       urls: [variantUrl(values.a), variantUrl(values.b)],
+      roots: [values.base ? `/@fs${resolve(values.base)}` : '', ''],
     });
     console.log(JSON.stringify({ ...result, load: Math.round(loadavg()[0]!) }));
   }
@@ -58,13 +60,11 @@ try {
   rmSync(cacheDir, { recursive: true, force: true });
 }
 
-type Request = { scene: string; pairs: number; spp: number; skipB: number; urls: (string | null)[] };
+type Request = { scene: string; pairs: number; spp: number; skipB: number; urls: (string | null)[]; roots: string[] };
 
-async function measure({ scene: id, pairs, spp, skipB, urls }: Request) {
+async function measure({ scene: id, pairs, spp, skipB, urls, roots }: Request) {
   const load = (path: string) => import(path);
   const { demos } = (await load('/src/scene/demos.ts')) as typeof import('../src/scene/demos');
-  const { createSceneGpu } = (await load('/src/render/scene-gpu.ts')) as typeof import('../src/render/scene-gpu');
-  const { PathTracer } = (await load('/src/render/path-tracer.ts')) as typeof import('../src/render/path-tracer');
   const { Accumulator } = (await load('/src/render/accumulator.ts')) as typeof import('../src/render/accumulator');
   const { cameraUniform } = (await load('/src/render/camera.ts')) as typeof import('../src/render/camera');
   const { buildBvh } = (await load('/src/bvh/build.ts')) as typeof import('../src/bvh/build');
@@ -83,17 +83,20 @@ async function measure({ scene: id, pairs, spp, skipB, urls }: Request) {
 
   const createModule = device.createShaderModule.bind(device);
   type Side = {
-    gpu: Awaited<ReturnType<typeof createSceneGpu>>;
+    gpu: import('../src/render/scene-gpu').SceneGpu;
     tracer: Awaited<ReturnType<NonNullable<Variant['create']>>>;
     accumulator: InstanceType<typeof Accumulator>;
     times: number[];
   };
   const sides: Side[] = [];
   const buildMs: number[] = [];
-  for (const url of urls) {
+  for (const [index, url] of urls.entries()) {
+    const source = roots[index]!;
+    const { createSceneGpu } = (await load(`${source}/src/render/scene-gpu.ts`)) as typeof import('../src/render/scene-gpu');
+    const { PathTracer } = (await load(`${source}/src/render/path-tracer.ts`)) as typeof import('../src/render/path-tracer');
     const variant: Variant = url ? (await load(url)).default : {};
     const gpu: Side['gpu'] =
-      variant.build || !sides[0]
+      variant.build || !sides[0] || source !== roots[0]
         ? await createSceneGpu(device, scene, async (positions, indices) => {
             const start = performance.now();
             const bvh = await (variant.build ?? buildBvh)(positions, indices);

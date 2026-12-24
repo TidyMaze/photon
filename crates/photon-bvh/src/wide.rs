@@ -24,18 +24,25 @@ struct Child {
     leaf: bool,
 }
 
-pub fn collapse(tree: &Tree, positions: &[f32], indices: &[u32]) -> Bvh {
+/// The wide tree and its number of levels below the root.
+pub fn collapse(tree: &Tree, positions: &[f32], indices: &[u32]) -> (Bvh, u32) {
     let mut bvh = Bvh { nodes: Vec::new(), triangles: Vec::with_capacity(tree.order.len() * 12) };
     if tree.nodes.is_empty() {
         bvh.nodes = vec![0; 20];
         bvh.triangles = vec![0.0; 12];
-        return bvh;
+        return (bvh, 0);
     }
     let plans = plan(tree);
     // Breadth first, so that the wide children of a node are contiguous.
     let mut queue = vec![0u32];
     let mut next = 0;
+    // Breadth first: a level ends where the queue stood when it began.
+    let (mut depth, mut level_end) = (0, 1);
     while next < queue.len() {
+        if next == level_end {
+            depth += 1;
+            level_end = queue.len();
+        }
         let node = queue[next];
         next += 1;
         let children = if plans[node as usize].leaf {
@@ -66,7 +73,7 @@ pub fn collapse(tree: &Tree, positions: &[f32], indices: &[u32]) -> Bvh {
         let boxes = slots.map(|child| child.map(|c| tree.nodes[c.node as usize].bounds));
         encode(&mut bvh.nodes, &tree.nodes[node as usize].bounds, &boxes, imask, child_base, triangle_base, meta);
     }
-    bvh
+    (bvh, depth)
 }
 
 /// Dynamic programme of the paper, children before parents.

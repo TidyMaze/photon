@@ -33,8 +33,8 @@ Prefix every private helper with the module name (`bvh_`, `bsdf_`, `env_`, `ligh
 
 | Binding | Type | Content |
 |---|---|---|
-| 0 | `storage array<vec4u>` | BVH nodes |
-| 1 | `storage array<vec4f>` | BVH-ordered triangles, 3 per triangle: `v0.xyz, bitcast(original triangle index)`, `e1.xyz, 0`, `e2.xyz, 0` |
+| 0 | `storage array<BvhNode>` | BVH nodes, 20 words each |
+| 1 | `storage array<BvhTriangle>` | BVH-ordered triangles, 12 words each: `v0.xyz, bitcast(original triangle index)`, `e1.xyz, 0`, `e2.xyz, 0`. A triangle split between leaves is there once per leaf |
 | 2 | `storage array<vec4u>` | per original triangle: `i0, i1, i2, material` |
 | 3 | `storage array<vec4u>` | per vertex: `octahedral normal (2x16 snorm), octahedral tangent (2x16 snorm), bitcast(u), bitcast(v)`. Tangent sign is bit 0 of the tangent word |
 | 4 | `storage array<Material>` | `Material` below |
@@ -96,13 +96,17 @@ same estimator as the WGSL, so both give nearly the same image sample for sample
   and comments only where it differs. A change to one is made to the other.
 - Off screen, row 0 is the top of the image, pixel = `ivec2(gl_FragCoord.xy)`. Only the display turns it over.
 - Storage buffers become `RGBA32UI` textures (never float ones: a small integer seen as a float is a denormal and may be flushed).
+- One shader loop traces the shadow ray of a vertex and then the next segment (`bvh_trace`): a lane does not wait for the
+  slowest shadow ray of its SIMD group. A path that ends still traces its last shadow ray. One loop for traversal and shading
+  was slower (no subgroup operations to gather the lanes).
 - GLSL ES 3.00 has no `bitCount`, `findMSB`, `findLSB`, `bitfieldReverse`, `unpackUnorm4x8`: written by hand.
 
 | Unit | Interface |
 |---|---|
 | `scene.ts` | `createGlScene(context, scene: SceneData): Promise<GlScene>`; `GlScene { inputs: Record<string, Texture>; values: Record<string, number \| ArrayLike<number>>; setEnvironment(desc): Promise<void>; destroy() }`, passed as they are to `draw` |
-| `tracer.ts` | `compileTracer(context): Promise<Program>`; `new GlTracer(context, program, width, height)`; `output: Target` with textures radiance, albedo, normal + roughness (`RGBA16F`), distance + material (`distanceFormat`), as the WebGPU tracer writes them; `render(scene, { camera, sample, clamp?, maxBounces? }, rows?)` one sample per pixel; `destroy()` |
-| `accumulator.ts` | `GlAccumulator.create(context, width, height)`; `add(tracer.output)`; `samples`; `radiance`, `albedo`, `normal`, `distance: Texture`; `reset()`; `destroy()` |
+| `tracer.ts` | `compileTracer(context): Promise<Program>`; `new GlTracer(context, program, width, height)`; `output: Target` with textures radiance, albedo, normal + roughness (`RGBA16F`), distance + material (`distanceFormat`), as the WebGPU tracer writes them; `render(scene, { camera, sample, samples?, clamp?, maxBounces? }, rows?)` the mean of `samples` (default 1) from `sample` on, radiance alpha = mean squared luminance of one sample, distance and material of the first; `destroy()` |
+| `accumulator.ts` | `GlAccumulator.create(context, width, height)`; `add(tracer.output, samples?)`, weighted by the samples it holds; `samples`; `radiance`, `albedo`, `normal`, `distance: Texture`; `reset()`; `destroy()` |
+| `load.ts` | `bands(from, load, height, remaining)`: the draws of a still submit. The load grows by rows of one sample, then by samples per draw (up to 8) once whole images fit; one count per image |
 | `denoiser.ts` | `GlDenoiser.create(context)`; `moving(inputs, camera, previousCamera, reset): Texture` (reprojection + a-trous on one sample); `still(accumulator): Texture` (a-trous on the mean, fading as the mean converges, in place of OIDN); `destroy()` |
 | `display.ts` | `GlDisplay.create(context)`; `draw(source: Texture, { exposure, bloom })` to the canvas; `destroy()` |
 | `viewer.ts` | `GlViewer.create(canvas, callbacks)`, with every public member of `Viewer` |

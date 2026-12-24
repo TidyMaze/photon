@@ -105,8 +105,20 @@ void bvh_hit_triangle(BvhRay ray, uint index) {
   }
 }
 
-void bvh_traverse(BvhRay ray, bool anyHit) {
-  uvec2 stack[BVH_STACK];
+// A global: a local array is zeroed again at each traversal.
+uvec2 bvh_stack[BVH_STACK];
+
+// The shadow ray of the last vertex, then the closest hit of the next segment, in one loop: a lane goes on to its
+// second ray while the others of its SIMD group are still on their first. Returns whether the shadow ray is blocked.
+bool bvh_trace(bool shadow, vec3 shadow_o, vec3 shadow_d, float reach, bool closest, vec3 o, vec3 d) {
+  BvhRay ray;
+  if (shadow) {
+    ray = bvh_ray(shadow_o, shadow_d, 0.0);
+  } else {
+    ray = bvh_ray(o, d, 0.0);
+  }
+  bvh_hit = Hit(shadow ? reach : T_MAX, 0.0, 0.0, NO_HIT);
+  bool occluded = false;
   uint size = 0u;
   // x: index of the first child node. y: children still to visit (bits 24 to 31), inner child mask (bits 0 to 7).
   uvec2 group = uvec2(0u, 0x80000000u);
@@ -116,7 +128,7 @@ void bvh_traverse(BvhRay ray, bool anyHit) {
     uint slot = (bit - 24u) ^ ray.octant;
     uint node = 5u * (group.x + bvh_count_bits(group.y & ((1u << slot) - 1u)));
     if (group.y >= 0x01000000u) {
-      stack[size] = group;
+      bvh_stack[size] = group;
       size++;
     }
 
@@ -131,30 +143,33 @@ void bvh_traverse(BvhRay ray, bool anyHit) {
     while (triangles != 0u) {
       // The lowest set bit, alone.
       bvh_hit_triangle(ray, links.y + bvh_top_bit(triangles & (~triangles + 1u)));
-      if (anyHit && bvh_hit.tri != NO_HIT) {
-        return;
+      // Any hit will do for a shadow ray.
+      if (shadow && bvh_hit.tri != NO_HIT) {
+        group.y = 0u;
+        size = 0u;
+        break;
       }
       triangles &= triangles - 1u;
     }
 
-    if (group.y < 0x01000000u) {
-      if (size == 0u) {
-        return;
-      }
-      size--;
-      group = stack[size];
+    if (group.y >= 0x01000000u) {
+      continue;
     }
+    if (size != 0u) {
+      size--;
+      group = bvh_stack[size];
+      continue;
+    }
+    if (!shadow) {
+      return occluded;
+    }
+    occluded = bvh_hit.tri != NO_HIT;
+    if (!closest) {
+      return occluded;
+    }
+    shadow = false;
+    ray = bvh_ray(o, d, 0.0);
+    bvh_hit = Hit(T_MAX, 0.0, 0.0, NO_HIT);
+    group = uvec2(0u, 0x80000000u);
   }
-}
-
-Hit trace_closest(vec3 o, vec3 d, float tmin, float tmax) {
-  bvh_hit = Hit(tmax, 0.0, 0.0, NO_HIT);
-  bvh_traverse(bvh_ray(o, d, tmin), false);
-  return bvh_hit;
-}
-
-bool trace_any(vec3 o, vec3 d, float tmin, float tmax) {
-  bvh_hit = Hit(tmax, 0.0, 0.0, NO_HIT);
-  bvh_traverse(bvh_ray(o, d, tmin), true);
-  return bvh_hit.tri != NO_HIT;
 }

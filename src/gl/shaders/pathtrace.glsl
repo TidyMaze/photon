@@ -5,10 +5,12 @@
 //!use env
 //!use lights
 
-// One sample per pixel per draw, the whole path in one invocation: no queue, and state in globals.
+// The mean of `frame_samples` per draw, whole paths in one invocation: no queue, and state in globals. A pixel whose
+// path ends starts its next sample at once, so that the lanes of a SIMD group do not wait for each other.
 uniform vec4 camera[4];
 uniform ivec2 frame_size;
 uniform uint frame_sample;
+uniform uint frame_samples;
 uniform uint frame_maxBounces;
 uniform float frame_clamp;
 // Probability that a light sample goes to the environment.
@@ -52,11 +54,12 @@ struct Path {
   float distance;
   bool hasSurface;
   uint material;
-  vec3 albedo;
-  vec4 normal;
 };
 
 Path path;
+// Sums over the samples of the pixel.
+vec3 pathtrace_albedo_sum;
+vec4 pathtrace_normal_sum;
 
 struct Surface {
   vec3 position;
@@ -82,11 +85,11 @@ float pathtrace_ior(uint material) {
 }
 
 // A ray through the pixel: Gaussian filter of radius 1.5 pixels, thin lens.
-void pathtrace_start(uvec2 pixel) {
+void pathtrace_start(uvec2 pixel, uint index) {
   // One subpixel offset for the whole image: NO_HIT stands for a pixel that does not exist.
-  rng_init(uvec2(NO_HIT), frame_sample);
+  rng_init(uvec2(NO_HIT), index);
   vec2 jitter = rand2();
-  rng_init(pixel, frame_sample);
+  rng_init(pixel, index);
   float radius = 0.5 * sqrt(-2.0 * log(1.0 - jitter.x * 0.98889));
   float angle = 2.0 * PI * jitter.y;
   vec2 uv = (vec2(pixel) + 0.5 + radius * vec2(cos(angle), sin(angle))) / vec2(frame_size);
@@ -107,7 +110,7 @@ void pathtrace_start(uvec2 pixel) {
   pathtrace_media_count = 0u;
   path = Path(
     origin, normalize(direction), vec3(1.0), vec3(0.0), vec3(0.0), 0.0, true, 0u, 0u, 0u, 0.0, view.pixelAngle,
-    0.0, false, 0u, vec3(0.0), vec4(0.0));
+    0.0, false, 0u);
 }
 
 // Index of refraction of the winning medium, leaving out one entry of `skip`. 0 in the open.
@@ -167,16 +170,25 @@ float pathtrace_power(float a, float b) {
   return a * a / (a * a + b * b);
 }
 
-// Adds light to the path, dimming bright indirect contributions that would leave fireflies.
-void pathtrace_add(vec3 light, uint roughBounces) {
+// The shadow ray of the last vertex, traced by the next step, and what it brings if nothing blocks it.
+bool pathtrace_shadow;
+vec3 pathtrace_shadow_o;
+vec3 pathtrace_shadow_d;
+float pathtrace_shadow_reach;
+vec3 pathtrace_shadow_light;
+
+// Dims bright indirect contributions that would leave fireflies.
+vec3 pathtrace_kept(vec3 light, uint roughBounces) {
   vec3 kept = light;
   if (roughBounces >= 2u && frame_clamp > 0.0) {
     kept *= min(1.0, frame_clamp / max(luminance(light), 1e-10));
   }
   // False for NaN as well as for infinity.
-  if (all(lessThan(abs(kept), vec3(T_MAX)))) {
-    path.radiance += kept;
-  }
+  return all(lessThan(abs(kept), vec3(T_MAX))) ? kept : vec3(0.0);
+}
+
+void pathtrace_add(vec3 light, uint roughBounces) {
+  path.radiance += pathtrace_kept(light, roughBounces);
 }
 
 void pathtrace_miss() {
@@ -277,7 +289,7 @@ bool pathtrace_delta_only(Bsdf m) {
     && (m.clearcoat == 0.0 || m.clearcoatRoughness * m.clearcoatRoughness < bsdf_SMOOTH_ALPHA);
 }
 
-// Next event estimation: one sample of either the environment or a lamp, and its shadow ray.
+// Next event estimation: one sample of either the environment or a lamp, and its shadow ray to trace.
 void pathtrace_light(Surface surface, mat3 basis, vec3 wo) {
   vec3 wi;
   vec3 radiance;
@@ -307,11 +319,12 @@ void pathtrace_light(Surface surface, mat3 basis, vec3 wo) {
     return;
   }
   vec3 origin = offset_ray(surface.position, side > 0.0 ? surface.faceNormal : -surface.faceNormal);
-  if (trace_any(origin, wi, 0.0, reach)) {
-    return;
-  }
   float weight = pathtrace_power(pdf, value.w) / pdf;
-  pathtrace_add(path.throughput * value.rgb * radiance * weight, path.roughBounces + 1u);
+  pathtrace_shadow = true;
+  pathtrace_shadow_o = origin;
+  pathtrace_shadow_d = wi;
+  pathtrace_shadow_reach = reach;
+  pathtrace_shadow_light = pathtrace_kept(path.throughput * value.rgb * radiance * weight, path.roughBounces + 1u);
 }
 
 bool pathtrace_scatter(Surface surface, mat3 basis, vec3 wo) {
@@ -356,9 +369,19 @@ bool pathtrace_scatter(Surface surface, mat3 basis, vec3 wo) {
   return true;
 }
 
-// Traces one segment. False once the path is over.
-bool pathtrace_step() {
-  Hit hit = trace_closest(path.o, path.d, 0.0, T_MAX);
+// Traces the pending shadow ray, and one segment if the path goes on. False once the path is over.
+bool pathtrace_step(bool alive) {
+  bool shadow = pathtrace_shadow;
+  pathtrace_shadow = false;
+  bool occluded = bvh_trace(
+    shadow, pathtrace_shadow_o, pathtrace_shadow_d, pathtrace_shadow_reach, alive, path.o, path.d);
+  if (shadow && !occluded) {
+    path.radiance += pathtrace_shadow_light;
+  }
+  if (!alive) {
+    return false;
+  }
+  Hit hit = bvh_hit;
   if (hit.tri == NO_HIT) {
     pathtrace_miss();
     return false;
@@ -397,12 +420,12 @@ bool pathtrace_step() {
     path.hasSurface = true;
     path.material = material;
     // Guides of the first hit, like depth, and free of chance: the denoiser divides by the albedo and multiplies back.
-    path.normal += vec4(surface.normal, surface.bsdf.roughness);
+    pathtrace_normal_sum += vec4(surface.normal, surface.bsdf.roughness);
     vec3 albedo = vec3(1.0);
     if (!pathtrace_delta_only(surface.bsdf)) {
       albedo = bsdf_albedo(surface.bsdf, wo);
     }
-    path.albedo += albedo;
+    pathtrace_albedo_sum += albedo;
   }
   pathtrace_emission(surface);
   if (path.bounces >= frame_maxBounces) {
@@ -414,15 +437,39 @@ bool pathtrace_step() {
 }
 
 void main() {
-  pathtrace_start(uvec2(gl_FragCoord.xy));
-  while (pathtrace_step()) {
+  uvec2 pixel = uvec2(gl_FragCoord.xy);
+  vec3 radiance = vec3(0.0);
+  float squares = 0.0;
+  vec4 depth = vec4(-1.0, 0.0, 0.0, 0.0);
+  uint done = 0u;
+  pathtrace_start(pixel, frame_sample);
+  bool alive = true;
+  while (done < frame_samples) {
+    alive = pathtrace_step(alive);
+    // A path that ends still has its last shadow ray to trace.
+    if (alive || pathtrace_shadow) {
+      continue;
+    }
+    // The sky, and a path given up before any surface.
+    if (!path.hasSurface) {
+      pathtrace_albedo_sum += vec3(1.0);
+    } else if (done == 0u) {
+      depth.xy = vec2(path.distance, float(path.material));
+    }
+    vec3 light = min(path.radiance, vec3(65000.0));
+    float lum = luminance(light);
+    radiance += light;
+    squares += min(lum * lum, 65000.0);
+    done++;
+    if (done < frame_samples) {
+      pathtrace_start(pixel, frame_sample + done);
+      alive = true;
+    }
   }
-  // The sky, and a path given up before any surface.
-  if (!path.hasSurface) {
-    path.albedo += vec3(1.0);
-  }
-  pathtrace_radiance_out = vec4(min(path.radiance, vec3(65000.0)), 1.0);
-  pathtrace_albedo_out = vec4(path.albedo, 1.0);
-  pathtrace_normal_out = path.normal;
-  pathtrace_depth_out = path.hasSurface ? vec4(path.distance, float(path.material), 0.0, 0.0) : vec4(-1.0, 0.0, 0.0, 0.0);
+  float weight = 1.0 / float(frame_samples);
+  // a: mean squared luminance of a sample, for the variance of the mean.
+  pathtrace_radiance_out = vec4(radiance, squares) * weight;
+  pathtrace_albedo_out = vec4(pathtrace_albedo_sum * weight, 1.0);
+  pathtrace_normal_out = pathtrace_normal_sum * weight;
+  pathtrace_depth_out = depth;
 }

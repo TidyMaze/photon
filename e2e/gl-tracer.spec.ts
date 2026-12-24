@@ -178,6 +178,46 @@ test('bands of rows, odd scenes, a new environment and destroy', async ({ page }
   expect(result.skyOnly).toBeGreaterThan(0.05);
 });
 
+test('several samples in one draw are the mean of as many draws, and their mean squared luminance', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors = await open(page);
+  const result = await page.evaluate(async () => {
+    const p = (window as any).photon;
+    const [width, height, count] = [128, 72, 5];
+    const scene = await p.demos.find((demo: any) => demo.id === 'materiaux').load();
+    const gl = await p.gl(scene, width, height);
+    const camera = p.cameraUniform(scene.camera, width, height);
+    const radiance = new Float32Array(width * height * 3);
+    const squares = new Float32Array(width * height);
+    const albedo = new Float32Array(width * height * 4);
+    let depth = new Float32Array(0);
+    for (let sample = 0; sample < count; sample++) {
+      gl.tracer.render(gl.resources, { camera, sample: 3 + sample });
+      const one = gl.read(0);
+      gl.read(1).forEach((value: number, i: number) => (albedo[i]! += value / count));
+      if (sample === 0) depth = gl.read(3);
+      for (let i = 0; i < width * height; i++) {
+        for (let c = 0; c < 3; c++) radiance[3 * i + c]! += one[4 * i + c]! / count;
+        const lum = 0.2126 * one[4 * i]! + 0.7152 * one[4 * i + 1]! + 0.0722 * one[4 * i + 2]!;
+        squares[i]! += Math.min(lum * lum, 65000) / count;
+      }
+    }
+    gl.tracer.render(gl.resources, { camera, sample: 3, samples: count });
+    const [together, guide, distance] = [gl.read(0), gl.read(1), gl.read(3)];
+    const apart = (a: number, b: number) => Math.abs(a - b) > 0.01 * Math.max(0.05, Math.abs(b));
+    const wrong = { radiance: 0, squares: 0, albedo: 0, depth: 0 };
+    for (let i = 0; i < width * height; i++) {
+      for (let c = 0; c < 3; c++) if (apart(together[4 * i + c]!, radiance[3 * i + c]!)) wrong.radiance++;
+      if (apart(together[4 * i + 3]!, squares[i]!)) wrong.squares++;
+      if (apart(guide[4 * i]!, albedo[4 * i]!)) wrong.albedo++;
+      if (distance[4 * i] !== depth[4 * i]) wrong.depth++;
+    }
+    return { wrong, error: gl.context.gl.getError() };
+  });
+  expect(errors).toEqual([]);
+  expect(result).toEqual({ wrong: { radiance: 0, squares: 0, albedo: 0, depth: 0 }, error: 0 });
+});
+
 test('an image of another size fills its layer the same way up', async ({ page }) => {
   const errors = await open(page);
   const rows = await page.evaluate(async () => {

@@ -43,9 +43,9 @@ export class GlAccumulator {
     return this.targets[this.current]!.textures[3]!;
   }
 
-  /** Adds a frame of one sample: the radiance, albedo, normal and distance textures of the tracer. */
-  add(output: Target): void {
-    this.samples++;
+  /** Adds a frame of `count` samples: the radiance, albedo, normal and distance textures of the tracer. */
+  add(output: Target, count = 1): void {
+    this.samples += count;
     const [radiance, albedo, normal, distance] = output.textures as [Texture, Texture, Texture, Texture];
     const next = 1 - this.current;
     draw(
@@ -62,7 +62,7 @@ export class GlAccumulator {
         accumulate_mean_normal: this.normal,
         accumulate_mean_distance: this.distance,
       },
-      { accumulate_weight: 1 / this.samples, accumulate_seed: this.samples },
+      { accumulate_weight: count / this.samples, accumulate_seed: this.samples },
     );
     this.current = next;
   }

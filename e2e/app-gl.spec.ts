@@ -91,17 +91,23 @@ test('the sun, the exposure and the lens change the picture', async ({ page }) =
   const errors = watchErrors(page);
   await openGl(page, 'exterieur');
   await openPanel(page);
-  // Focused close, the far ground blurs well above the noise of the picture.
-  await slide(page, 'focus', -0.5);
   let last = await settled(page);
-  for (const [id, value] of [['sun-height', 70], ['sun-direction', 100], ['exposure', 1.5], ['aperture', 8]] as const) {
+  const changes = async (id: string, value: number) => {
     await slide(page, id, value);
     const next = await settled(page);
-    expect(difference(last, next), id).toBeGreaterThan(0.5);
+    const moved = difference(last, next);
+    console.log(`${id}: ${moved.toFixed(2)}`);
+    expect(moved, id).toBeGreaterThan(0.5);
     last = next;
-  }
-  await slide(page, 'focus', 1);
-  expect(difference(last, await settled(page)), 'focus').toBeGreaterThan(0.5);
+  };
+  for (const [id, value] of [['sun-height', 70], ['sun-direction', 100], ['exposure', 1.5]] as const) await changes(id, value);
+  // Noise counts in the difference too: the lens is judged where its blur is far above it, on sharp edges close by.
+  await openGl(page, 'nature-morte');
+  await openPanel(page);
+  await slide(page, 'focus', -0.5);
+  last = await settled(page);
+  await changes('aperture', 8);
+  await changes('focus', 1);
   await page.locator('#denoise').uncheck();
   await waitForSamples(page, 8);
   expect(errors).toEqual([]);
@@ -247,6 +253,53 @@ test('still samples start in thin bands, and no more than two submits wait for t
     return seen;
   });
   expect(Math.min(...times)).toBeGreaterThan(3);
+});
+
+test.describe('a small picture', () => {
+  // Small enough for a fast GPU to hold several whole samples in one submit.
+  test.use({ viewport: { width: 200, height: 200 }, deviceScaleFactor: 1 });
+
+  test('takes several samples per draw, and counts each of them once', async ({ page }) => {
+    await page.addInitScript(() => {
+      const state = window as unknown as { most: number; end: number; holes: number };
+      Object.assign(state, { most: 0, end: 0, holes: 0 });
+      const gl = WebGL2RenderingContext.prototype;
+      const { getUniformLocation, uniform1uiv } = gl;
+      const names = new WeakMap<WebGLUniformLocation, string>();
+      gl.getUniformLocation = function (program, name) {
+        const location = getUniformLocation.call(this, program, name);
+        if (location) names.set(location, name);
+        return location;
+      };
+      let first = 0;
+      gl.uniform1uiv = function (this: WebGL2RenderingContext, location: WebGLUniformLocation | null, value: Uint32List) {
+        const name = location && names.get(location);
+        const number = (value as number[])[0]!;
+        if (name === 'frame_sample') first = number;
+        if (name === 'frame_samples') {
+          // Each image starts where the last one ended.
+          if (first !== state.end && first + number !== state.end) state.holes++;
+          state.most = Math.max(state.most, number);
+          state.end = first + number;
+        }
+        uniform1uiv.call(this, location, value as number[]);
+      };
+    });
+    await openGl(page, 'cornell');
+    await page.waitForTimeout(1500);
+    await waitForSamples(page, 512);
+    const seen = await page.evaluate(() => {
+      const { most, end, holes } = window as unknown as { most: number; end: number; holes: number };
+      return { most, end, holes, shown: Number(document.getElementById('samples')!.textContent) };
+    });
+    console.log(`small picture: up to ${seen.most} samples per draw, ${seen.shown} shown, ${seen.end} traced`);
+    expect(seen.most).toBeGreaterThan(1);
+    // Nothing but the preview and the first still image restarts the sequence.
+    expect(seen.holes).toBeLessThanOrEqual(1);
+    // At most the images not yet shown are ahead.
+    expect(seen.end).toBeGreaterThanOrEqual(seen.shown);
+    expect(seen.end - seen.shown).toBeLessThanOrEqual(16);
+  });
 });
 
 test('a device refused by requestDevice gives way to WebGL2', async ({ page }) => {
